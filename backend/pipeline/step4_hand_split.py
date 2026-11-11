@@ -116,8 +116,12 @@ def split_hands(
     if not clusters:
         for g in grace_notes:
             g["hand"] = "right" if int(g["midi"]) >= 60 else "left"
+            if g.get("p_conf") is None:
+                g["p_conf"] = 0.72
             g["needs_review"] = True
             g.setdefault("review_reason", "grace_candidate")
+            if not g.get("review_detail"):
+                g["review_detail"] = "短时值倚音候选，请试听确认保留或删除"
         return grace_notes
 
     num_clusters = len(clusters)
@@ -242,13 +246,22 @@ def split_hands(
 
             assigned_by_id[str(note["id"])] = note
 
-    # Propagate main-note hands to attached grace notes
+    # Propagate main-note hands and confidence to attached grace notes
     for g in grace_notes:
         main_id = g.get("grace_main_id")
         if main_id and str(main_id) in assigned_by_id:
-            g["hand"] = assigned_by_id[str(main_id)]["hand"]
+            parent_note = assigned_by_id[str(main_id)]
+            g["hand"] = parent_note["hand"]
+            if g.get("p_conf") is None:
+                parent_conf = parent_note.get("p_conf")
+                g["p_conf"] = round(
+                    max(0.55, (float(parent_conf) if parent_conf is not None else 0.85) - 0.12),
+                    4,
+                )
         else:
             g["hand"] = "right" if int(g["midi"]) >= 60 else "left"
+            if g.get("p_conf") is None:
+                g["p_conf"] = 0.72
         g["needs_review"] = True
         g.setdefault("review_reason", "grace_candidate")
         if not g.get("review_detail"):

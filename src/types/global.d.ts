@@ -13,6 +13,7 @@ export interface FileFilter {
 export interface Piano2ScoreBridge {
   getBackendConfig: () => Promise<BackendConfig>;
   selectAudioFile: () => Promise<string | null>;
+  getPathForFile?: (file: File) => string;
   exportPdf: (defaultFilename?: string) => Promise<SaveFileResult>;
   saveTextFile: (
     defaultFilename: string,

@@ -47,7 +47,8 @@ def clean_and_detect_grace(
         item["t_off"] = t_off
         item["t_sym_off"] = t_off
         item["midi"] = int(item["midi"])
-        item["velocity"] = int(item.get("velocity", 64))
+        raw_vel = item.get("velocity")
+        item["velocity"] = 64 if raw_vel is None else int(raw_vel)
         item["onset_ql"] = float(sec_to_ql_fn(t_on))
         item["quant_dev_ql"] = float(quantize_deviation_ql(item["onset_ql"], grid_ql))
         item["t_beat"] = max(0.15, float(local_beat_period_fn(t_on)))

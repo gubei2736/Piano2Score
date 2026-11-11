@@ -57,7 +57,8 @@ def estimate_key_signature(notes: list[dict[str, Any]]) -> str:
     s = stream.Stream()
     for item in active:
         n_obj = note.Note(int(item["midi"]))
-        dur = max(0.25, float(item.get("duration_ql", 0.5)))
+        raw_dur = item.get("duration_ql")
+        dur = max(0.25, 0.5 if raw_dur is None else float(raw_dur))
         n_obj.duration = music21.duration.Duration(dur)
         s.append(n_obj)
     try:
@@ -306,7 +307,8 @@ def build_musicxml_and_metadata(
             continue
 
         t_on = float(item["t_on"])
-        t_off = float(item.get("t_sym_off", item["t_off"]))
+        raw_t_sym_off = item.get("t_sym_off")
+        t_off = float(item["t_off"] if raw_t_sym_off is None else raw_t_sym_off)
         q_on = max(0.0, _snap_to_grid(float(sec_to_ql_fn(t_on)), grid_ql))
         q_off_raw = float(sec_to_ql_fn(t_off))
         dur_ql = 0.0 if is_grace else _decompose_clean_duration(max(grid_ql, q_off_raw - q_on), grid_ql)
@@ -337,8 +339,8 @@ def build_musicxml_and_metadata(
                 "beat": beat_in_m,
                 "onset_sec": round(t_on, 4),
                 "duration_ql": round(dur_ql, 4),
-                "hand": item.get("hand", "right"),
-                "confidence": round(float(item.get("p_conf", 0.9)), 4),
+                "hand": item.get("hand") or "right",
+                "confidence": round(0.9 if item.get("p_conf") is None else float(item.get("p_conf")), 4),
                 "needs_review": bool(item.get("needs_review", False)),
                 "is_grace": is_grace,
                 "review_reason": item.get("review_reason"),
@@ -450,8 +452,11 @@ def export_split_midi_bytes(
         if item.get("deleted", False):
             continue
         t_on = max(0.0, float(item["t_on"]))
-        t_off = max(t_on + 0.03, float(item.get("t_sym_off", item["t_off"])))
-        vel = max(1, min(127, int(item.get("velocity", 72))))
+        raw_t_sym_off = item.get("t_sym_off")
+        t_off_val = item["t_off"] if raw_t_sym_off is None else raw_t_sym_off
+        t_off = max(t_on + 0.03, float(t_off_val))
+        raw_vel = item.get("velocity")
+        vel = max(1, min(127, 72 if raw_vel is None else int(raw_vel)))
         midi_pitch = max(21, min(108, int(item["midi"])))
         pm_note = pretty_midi.Note(velocity=vel, pitch=midi_pitch, start=t_on, end=t_off)
         if item.get("hand", "right") == "left":

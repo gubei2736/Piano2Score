@@ -20,11 +20,15 @@ from backend.pipeline.step5_to_xml import build_musicxml_and_metadata, export_sp
 ProgressCallback = Callable[[str, int, str], None]
 
 
+def _coalesce_float(val: Any, default: float) -> float:
+    return default if val is None else float(val)
+
+
 def _compute_acc_confidence(notes: list[dict[str, Any]]) -> float:
     active = [n for n in notes if not n.get("deleted", False)]
     if not active:
         return 1.0
-    total = sum(float(n.get("p_conf", 0.9)) for n in active)
+    total = sum(_coalesce_float(n.get("p_conf"), 0.9) for n in active)
     return round(total / len(active), 4)
 
 
@@ -274,9 +278,11 @@ def export_job_midi_from_state(state: dict[str, Any]) -> bytes:
             continue
         raw = raw_by_id.get(str(m["id"]), {})
         t_on = float(m["onset_sec"])
-        bpm = float(latest.get("average_bpm", 100.0))
+        bpm = _coalesce_float(latest.get("average_bpm"), 100.0)
         sec_per_ql = 60.0 / max(20.0, bpm)
-        t_off = float(raw.get("t_off", t_on + max(0.05, float(m.get("duration_ql", 0.5)) * sec_per_ql)))
+        duration_ql = _coalesce_float(m.get("duration_ql"), 0.5)
+        raw_t_off = raw.get("t_off")
+        t_off = _coalesce_float(raw_t_off, t_on + max(0.05, duration_ql * sec_per_ql))
         midi_notes.append(
             {
                 "midi": int(m["midi"]),

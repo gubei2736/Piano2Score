@@ -223,6 +223,21 @@ export function App(): React.ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, activeTrack?.audioBlobUrl, playbackRate, effectiveDurationSec, triggerScoreAudioWindow]);
 
+  const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
+
+  // Prevent Electron/Chromium from navigating to a dropped file if dropped outside active zones.
+  useEffect(() => {
+    const preventWindowDrop = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("dragover", preventWindowDrop);
+    window.addEventListener("drop", preventWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", preventWindowDrop);
+      window.removeEventListener("drop", preventWindowDrop);
+    };
+  }, []);
+
   const handleAudioTimeUpdate = useCallback(
     (sec: number) => {
       const prev = lastSynthSecRef.current;
@@ -406,6 +421,98 @@ export function App(): React.ReactElement {
       setViewStage(trackOrder.length > 0 ? "workbench" : "import");
       showToast(`转录失败: ${msg}`);
     }
+  };
+
+  const ALLOWED_AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"]);
+
+  const resolveDroppedAudioPath = (dt: DataTransfer | null): string | null => {
+    if (!dt) return null;
+    const files = dt.files;
+    if (files && files.length > 0) {
+      const file = files[0];
+      const bridgePath = window.piano2score?.getPathForFile?.(file)?.trim();
+      if (bridgePath) return bridgePath;
+      const legacyPath = (file as File & { path?: unknown }).path;
+      if (typeof legacyPath === "string" && legacyPath.trim()) {
+        return legacyPath.trim();
+      }
+    }
+    const uriList = dt.getData("text/uri-list") || dt.getData("text/plain");
+    if (uriList) {
+      const firstLine = uriList
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line && !line.startsWith("#"));
+      if (firstLine && firstLine.startsWith("file:///")) {
+        try {
+          let decoded = decodeURIComponent(firstLine.slice("file://".length));
+          if (/^\/[A-Za-z]:\//.test(decoded)) {
+            decoded = decoded.slice(1);
+          }
+          return decoded;
+        } catch {
+          // ignore malformed URI
+        }
+      }
+    }
+    return null;
+  };
+
+  const handleAudioDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+    if (!isDragOverDropzone) {
+      setIsDragOverDropzone(true);
+    }
+  };
+
+  const handleAudioDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const related = e.relatedTarget as Node | null;
+    if (!related || !e.currentTarget.contains(related)) {
+      setIsDragOverDropzone(false);
+    }
+  };
+
+  const handleAudioDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOverDropzone(false);
+
+    const files = e.dataTransfer?.files;
+    const droppedFile = files && files.length > 0 ? files[0] : null;
+    const resolvedPath = resolveDroppedAudioPath(e.dataTransfer);
+
+    if (!resolvedPath) {
+      if (droppedFile) {
+        const lowerName = droppedFile.name.toLowerCase();
+        const dotIdx = lowerName.lastIndexOf(".");
+        const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : "";
+        if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+          showToast("不支持的文件格式，请拖入 WAV / MP3 / FLAC / M4A / OGG / AAC 音频");
+          return;
+        }
+        showToast("无法读取拖拽文件的本地路径，请使用桌面端拖拽或点击选择文件");
+      } else {
+        showToast("未检测到可导入的音频文件");
+      }
+      return;
+    }
+
+    const cleanLower = resolvedPath.toLowerCase();
+    const dotIdx = cleanLower.lastIndexOf(".");
+    const ext = dotIdx >= 0 ? cleanLower.slice(dotIdx) : "";
+    if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+      showToast("不支持的文件格式，请拖入 WAV / MP3 / FLAC / M4A / OGG / AAC 音频");
+      return;
+    }
+
+    setShowImportModal(false);
+    await startTranscriptionJob(resolvedPath);
   };
 
   const handleChooseFileAndImport = async () => {
@@ -701,12 +808,22 @@ export function App(): React.ReactElement {
             )}
 
             <div
+              data-testid="landing-audio-dropzone"
               onClick={handleChooseFileAndImport}
+              onDragEnter={handleAudioDragOver}
+              onDragOver={handleAudioDragOver}
+              onDragLeave={handleAudioDragLeave}
+              onDrop={handleAudioDrop}
               className="border-2 border-dashed rounded-xl p-6 cursor-pointer hover:opacity-85 transition space-y-2"
-              style={{ borderColor: "var(--border-subtle)" }}
+              style={{
+                borderColor: isDragOverDropzone ? "var(--accent-primary)" : "var(--border-subtle)",
+                backgroundColor: isDragOverDropzone ? "rgba(44, 94, 79, 0.08)" : undefined,
+              }}
             >
               <Upload className="w-6 h-6 mx-auto" style={{ color: "var(--accent-primary)" }} />
-              <div className="text-sm font-semibold">点击选择钢琴音频文件</div>
+              <div className="text-sm font-semibold">
+                {isDragOverDropzone ? "松开鼠标即可导入并开始转录" : "点击或拖拽钢琴音频文件到此处"}
+              </div>
               <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                 支持 WAV / MP3 / FLAC / M4A / OGG / AAC
               </div>
@@ -904,12 +1021,22 @@ export function App(): React.ReactElement {
             </div>
 
             <div
+              data-testid="modal-audio-dropzone"
               onClick={handleChooseFileAndImport}
-              className="border-2 border-dashed rounded-xl p-6 text-center cursor-pointer hover:opacity-85 space-y-1.5"
-              style={{ borderColor: "var(--border-subtle)" }}
+              onDragEnter={handleAudioDragOver}
+              onDragOver={handleAudioDragOver}
+              onDragLeave={handleAudioDragLeave}
+              onDrop={handleAudioDrop}
+              className="border-2 border-dashed rounded-xl p-6 text-center cursor-pointer hover:opacity-85 transition space-y-1.5"
+              style={{
+                borderColor: isDragOverDropzone ? "var(--accent-primary)" : "var(--border-subtle)",
+                backgroundColor: isDragOverDropzone ? "rgba(44, 94, 79, 0.08)" : undefined,
+              }}
             >
               <Upload className="w-6 h-6 mx-auto" style={{ color: "var(--accent-primary)" }} />
-              <div className="text-sm font-medium">点击选择音频文件</div>
+              <div className="text-sm font-medium">
+                {isDragOverDropzone ? "松开鼠标即可导入并开始转录" : "点击或拖拽音频文件到此处"}
+              </div>
               <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                 支持 .mp3 / .wav / .flac / .m4a / .ogg / .aac
               </div>
@@ -1073,6 +1200,15 @@ export function App(): React.ReactElement {
               立即导出
             </button>
           </div>
+        </div>
+      )}
+
+      {(viewStage !== "workbench" || showImportModal) && toastMessage && (
+        <div
+          className="no-print fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-xl text-xs font-medium text-white shadow-lg"
+          style={{ backgroundColor: "var(--accent-primary)" }}
+        >
+          {toastMessage}
         </div>
       )}
     </div>

@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.job_store import JobStore
-from backend.pipeline.runner import requantize_from_state
+from backend.pipeline.runner import _compute_acc_confidence, requantize_from_state
 from backend.pipeline.step0_audio_decode import (
     AudioSecurityError,
     decode_audio_to_wav,
@@ -29,7 +29,7 @@ from backend.pipeline.step2_beat_track import (
 )
 from backend.pipeline.step3_clean_and_grace import clean_and_detect_grace
 from backend.pipeline.step4_hand_split import span_cost, split_hands
-from backend.pipeline.step5_to_xml import build_musicxml_and_metadata
+from backend.pipeline.step5_to_xml import build_musicxml_and_metadata, export_split_midi_bytes
 from backend.server import create_app
 
 
@@ -303,3 +303,91 @@ def test_real_sidecar_handshake_env_token(tmp_path: Path) -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_none_p_conf_grace_notes_regression(tmp_path: Path) -> None:
+    """Regression test: step1 emits p_conf=None and grace notes must never raise NoneType float() errors."""
+    beats = [i * 0.5 for i in range(9)]
+    time_map, bpm = build_time_map(beats, "4/4", [0.0, 2.0, 4.0])
+    sec_to_ql, _, local_t_beat = build_time_map_functions(time_map)
+
+    raw_notes = [
+        # Main notes + grace notes, all initialized with p_conf=None (exact step1 output)
+        {"id": "n_grace_1", "midi": 77, "t_on": 0.45, "t_off": 0.50, "velocity": 58, "p_conf": None},
+        {"id": "n_main_1", "midi": 60, "t_on": 0.50, "t_off": 1.00, "velocity": 96, "p_conf": None},
+        {"id": "n_bass_1", "midi": 48, "t_on": 0.50, "t_off": 1.00, "velocity": 88, "p_conf": None},
+        {"id": "n_grace_2", "midi": 74, "t_on": 1.46, "t_off": 1.50, "velocity": None, "p_conf": None},
+        {"id": "n_main_2", "midi": 64, "t_on": 1.50, "t_off": 2.00, "velocity": 90, "p_conf": None},
+    ]
+
+    cleaned = clean_and_detect_grace(raw_notes, sec_to_ql, local_t_beat, "1/16", True)
+    split = split_hands(cleaned)
+    assert any(n.get("is_grace") for n in split)
+    assert all(n.get("p_conf") is not None for n in split)
+
+    acc = _compute_acc_confidence(split)
+    assert 0.0 < acc <= 1.0
+
+    # Also verify downstream resilience if raw None fields reach step5 / runner directly
+    split_with_nulls = [dict(n) for n in split]
+    split_with_nulls[0]["p_conf"] = None
+    split_with_nulls[0]["t_sym_off"] = None
+    split_with_nulls[0]["velocity"] = None
+    assert 0.0 < _compute_acc_confidence(split_with_nulls) <= 1.0
+
+    xml, _, meta, _ = build_musicxml_and_metadata(
+        notes=split_with_nulls,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert "<score-partwise" in xml
+    assert len(meta) == len(split_with_nulls)
+
+    midi_bytes = export_split_midi_bytes(split_with_nulls, [], average_bpm=bpm)
+    assert len(midi_bytes) > 20
+
+    # All-grace-notes edge case (`if not clusters:` branch in step4_hand_split)
+    grace_only = clean_and_detect_grace(
+        [
+            {"id": "g_only", "midi": 72, "t_on": 0.45, "t_off": 0.49, "velocity": 55, "p_conf": None},
+            {"id": "g_anchor", "midi": 60, "t_on": 0.50, "t_off": 0.54, "velocity": 95, "p_conf": None},
+        ],
+        sec_to_ql,
+        local_t_beat,
+        "1/16",
+        True,
+    )
+    grace_only_split = split_hands([dict(n, is_grace=True) for n in grace_only])
+    assert all(n.get("p_conf") is not None for n in grace_only_split)
+
+    # Full runner requantize path on unannotated step1 notes containing grace notes & p_conf=None
+    state = {
+        "job_id": "job_grace_null",
+        "status": "completed",
+        "title": "Grace Piece",
+        "audio_filename": "grace.wav",
+        "audio_path": str(tmp_path / "grace.wav"),
+        "wav_path": str(tmp_path / "decoded.wav"),
+        "duration_sec": 3.0,
+        "quantize_grid": "1/16",
+        "simplicity_mode": "standard",
+        "enable_pedal_clean": True,
+        "raw_notes": raw_notes,
+        "pedal_intervals": [],
+        "beats": beats,
+        "downbeats": [0.0, 2.0, 4.0],
+        "detected_key": "C Major",
+        "key_is_heuristic": True,
+        "detected_time_signature": "4/4",
+        "time_signature_is_heuristic": False,
+        "active_key": "C Major",
+        "active_time_signature": "4/4",
+        "patches_by_id": {},
+        "latest_result": {},
+    }
+    _, result = requantize_from_state(state)
+    assert len(result["notes_metadata"]) == 5
+    assert all(isinstance(n["confidence"], float) for n in result["notes_metadata"])

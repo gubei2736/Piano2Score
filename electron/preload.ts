@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 export interface BackendConfigPayload {
   baseUrl: string;
@@ -21,6 +21,13 @@ contextBridge.exposeInMainWorld("piano2score", {
 
   selectAudioFile: (): Promise<string | null> =>
     ipcRenderer.invoke("p2s:select-audio-file"),
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file) || "";
+    } catch {
+      return "";
+    }
+  },
 
   exportPdf: (defaultFilename?: string): Promise<SaveFileResult> =>
     ipcRenderer.invoke("p2s:export-pdf", defaultFilename),
