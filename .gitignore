@@ -16,6 +16,7 @@ runtime-python.tar.gz
 # Bundled large binaries & model checkpoints (fetched via scripts/fetch_models.py)
 resources/bin/
 resources/models/
+resources/python-runtime/
 !resources/bin/.gitkeep
 !resources/models/.gitkeep
 

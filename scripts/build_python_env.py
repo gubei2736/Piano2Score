@@ -8,11 +8,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCK_FILE = REPO_ROOT / "backend" / "requirements-lock.txt"
-DEFAULT_STAGE_PREFIX = Path(r"C:\p2s_env")
+DEFAULT_STAGE_PREFIX = Path(tempfile.gettempdir()) / "p2s_env"
 DEFAULT_ARCHIVE = REPO_ROOT / "runtime-python.tar.gz"
 DEFAULT_UNPACK_OUT = REPO_ROOT / "resources" / "python-runtime"
 
@@ -38,6 +39,22 @@ def _find_conda_bat() -> str:
     raise FileNotFoundError("Unable to locate conda.bat.")
 
 
+def _resolve_env_prefix_and_python(conda_env_name: str) -> tuple[Path, Path]:
+    direct_prefix = Path(r"D:\Public_Environment\Conda\envs") / conda_env_name
+    direct_py = direct_prefix / ("python.exe" if sys.platform == "win32" else "bin/python")
+    if direct_prefix.is_dir() and direct_py.is_file():
+        return direct_prefix, direct_py
+
+    conda_bat = _find_conda_bat()
+    out = subprocess.check_output(
+        [conda_bat, "run", "-n", conda_env_name, "python", "-c", "import sys; print(sys.prefix)"],
+        text=True,
+    ).strip()
+    prefix = Path(out.splitlines()[-1].strip())
+    py = prefix / ("python.exe" if sys.platform == "win32" else "bin/python")
+    return prefix, py
+
+
 def build_runtime(
     conda_env_name: str = "piano2score",
     archive_path: Path = DEFAULT_ARCHIVE,
@@ -46,59 +63,69 @@ def build_runtime(
     skip_pack: bool = False,
 ) -> None:
     """Pack a clean Conda/Micromamba Python 3.10.14 runtime without Scripts/activate.bat reliance."""
-    if not skip_pack:
-        # Ensure conda-pack is installed inside the base/target conda environment
-        conda_bat = _find_conda_bat()
-        _run(
-            [
-                conda_bat,
-                "run",
-                "-n",
-                conda_env_name,
-                "python",
-                "-m",
-                "pip",
-                "install",
-                "--quiet",
-                "conda-pack",
-            ]
-        )
-        if archive_path.is_file():
-            archive_path.unlink()
-        _run(
-            [
-                conda_bat,
-                "run",
-                "-n",
-                conda_env_name,
-                "conda-pack",
-                "--ignore-missing-files",
-                "-o",
-                str(archive_path),
-            ]
-        )
-
-    if not archive_path.is_file():
-        raise FileNotFoundError(f"Packed archive not found: {archive_path}")
-
-    # Unpack into short Windows path first to bypass MAX_PATH 260 issues
     if short_unpack_dir.exists():
         shutil.rmtree(short_unpack_dir)
-    short_unpack_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[UNPACK] Extracting {archive_path} -> {short_unpack_dir}")
-    with tarfile.open(archive_path, "r:gz") as tf:
-        tf.extractall(path=short_unpack_dir)
+    try:
+        if not skip_pack:
+            env_prefix, env_python = _resolve_env_prefix_and_python(conda_env_name)
+            env_vars = os.environ.copy()
+            conda_bin = str(Path(r"D:\Public_Environment\Conda\condabin"))
+            conda_scripts = str(Path(r"D:\Public_Environment\Conda\Scripts"))
+            env_vars["PATH"] = os.pathsep.join([conda_bin, conda_scripts, env_vars.get("PATH", "")])
 
-    unpack_bin = short_unpack_dir / "Scripts" / "conda-unpack.exe"
-    if unpack_bin.is_file():
-        _run([str(unpack_bin)])
+            has_pack = subprocess.run(
+                [str(env_python), "-c", "import conda_pack"],
+                check=False,
+                capture_output=True,
+            ).returncode == 0
+            if not has_pack:
+                _run(
+                    [str(env_python), "-m", "pip", "install", "--quiet", "conda-pack"],
+                    env=env_vars,
+                )
+            # Use direct --format no-archive into short Windows path to avoid MAX_PATH & gzip overhead
+            conda_pack_bin = env_prefix / ("Scripts/conda-pack.exe" if sys.platform == "win32" else "bin/conda-pack")
+            pack_cmd = (
+                [str(conda_pack_bin)]
+                if conda_pack_bin.is_file()
+                else [str(env_python), "-m", "conda_pack.cli"]
+            )
+            _run(
+                pack_cmd
+                + [
+                    "--prefix",
+                    str(env_prefix),
+                    "--ignore-missing-files",
+                    "--ignore-editable-packages",
+                    "--format",
+                    "no-archive",
+                    "-o",
+                    str(short_unpack_dir),
+                ],
+                env=env_vars,
+            )
+        else:
+            if not archive_path.is_file():
+                raise FileNotFoundError(f"Packed archive not found: {archive_path}")
+            short_unpack_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[UNPACK] Extracting {archive_path} -> {short_unpack_dir}")
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(path=short_unpack_dir)
 
-    # Mirror unpacked runtime into resources/python-runtime for electron-builder extraResources
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    shutil.copytree(short_unpack_dir, output_dir, symlinks=False)
-    print(f"[OK] Standalone Python runtime prepared at {output_dir}")
+        unpack_bin = short_unpack_dir / "Scripts" / "conda-unpack.exe"
+        if unpack_bin.is_file():
+            _run([str(unpack_bin)])
+
+        # Mirror unpacked runtime into resources/python-runtime for electron-builder extraResources
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        print(f"[COPY] Copying standalone runtime -> {output_dir}")
+        shutil.copytree(short_unpack_dir, output_dir, symlinks=False)
+        print(f"[OK] Standalone Python runtime prepared at {output_dir}")
+    finally:
+        if short_unpack_dir.exists():
+            shutil.rmtree(short_unpack_dir, ignore_errors=True)
 
 
 def main() -> int:
