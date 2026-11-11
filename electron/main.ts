@@ -219,8 +219,12 @@ function createWindow(): void {
     },
   });
 
-  if (process.env.VITE_DEV_SERVER_URL || !app.isPackaged) {
-    const devUrl = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
+  if (process.env.VITE_DEV_SERVER_URL) {
+    mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL).catch(() => {
+      mainWindow?.loadFile(path.join(app.getAppPath(), "dist", "index.html"));
+    });
+  } else if (!app.isPackaged && process.env.P2S_PREFER_DIST !== "1") {
+    const devUrl = "http://127.0.0.1:5173";
     mainWindow.loadURL(devUrl).catch(() => {
       mainWindow?.loadFile(path.join(app.getAppPath(), "dist", "index.html"));
     });
@@ -258,13 +262,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("p2s:export-pdf", async (_event, defaultFilename?: string) => {
     if (!mainWindow) return { canceled: true };
-    const saveRes = await dialog.showSaveDialog(mainWindow, {
-      title: "导出矢量五线谱 PDF",
-      defaultPath: defaultFilename || "Piano2Score_Sheet.pdf",
-      filters: [{ name: "PDF Document", extensions: ["pdf"] }],
-    });
-    if (saveRes.canceled || !saveRes.filePath) {
-      return { canceled: true };
+    const e2eTarget = process.env.P2S_E2E_PDF_OUT?.trim();
+    let targetPath = e2eTarget || "";
+    if (!targetPath) {
+      const saveRes = await dialog.showSaveDialog(mainWindow, {
+        title: "导出矢量五线谱 PDF",
+        defaultPath: defaultFilename || "Piano2Score_Sheet.pdf",
+        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { canceled: true };
+      }
+      targetPath = saveRes.filePath;
     }
 
     const pdfBuffer = await mainWindow.webContents.printToPDF({
@@ -272,8 +281,9 @@ function registerIpcHandlers(): void {
       preferCSSPageSize: true,
       pageSize: "A4",
     });
-    fs.writeFileSync(saveRes.filePath, pdfBuffer);
-    return { canceled: false, filePath: saveRes.filePath };
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, pdfBuffer);
+    return { canceled: false, filePath: targetPath };
   });
 
   ipcMain.handle(

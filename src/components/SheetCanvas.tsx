@@ -91,7 +91,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       try {
         if (!osmdRef.current) {
           osmdRef.current = new OpenSheetMusicDisplay(container, {
-            autoResize: true,
+            autoResize: false,
             backend: "svg",
             drawTitle: false,
             drawSubtitle: false,
@@ -106,16 +106,21 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         await osmd.load(musicxmlContent);
         if (cancelled) return;
 
-        // Pre-color notes in OSMD Sheet model before SVG draw
-        const reviewLookup = new Map<string, NoteMetadata>();
-        for (const n of notesMetadata) {
-          if (!n.deleted) {
-            const key = `${n.measure}:${n.midi}`;
-            if (n.needs_review || !reviewLookup.has(key)) {
-              reviewLookup.set(key, n);
-            }
+        // Pre-index notes by measure & MIDI pitch (OSMD halfTone = MIDI - 12)
+        const reviewQueues = new Map<string, NoteMetadata[]>();
+        const sortedNotes = [...notesMetadata]
+          .filter((n) => !n.deleted)
+          .sort((a, b) => a.onset_sec - b.onset_sec);
+        for (const n of sortedNotes) {
+          const key = `${n.measure}:${n.midi}`;
+          const list = reviewQueues.get(key);
+          if (list) {
+            list.push(n);
+          } else {
+            reviewQueues.set(key, [n]);
           }
         }
+        const consumedCounts = new Map<string, number>();
 
         osmd.Zoom = zoomPct / 100;
         osmd.render();
@@ -156,9 +161,14 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                   for (const gNote of gve.notes) {
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
                     const svgEl = (gNote as any).getSVGGElement?.() as SVGGElement | undefined;
-                    if (!svgEl) continue;
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    const svgId = (gNote as any).getSVGId?.() as string | undefined;
+                    const liveEl =
+                      (svgId ? (document.getElementById(`vf-${svgId}`) as SVGGElement | null) : null) ||
+                      svgEl;
+                    if (!liveEl) continue;
 
-                    const r = svgEl.getBoundingClientRect();
+                    const r = liveEl.getBoundingClientRect();
                     if (r.width > 0 && r.height > 0) {
                       minLeft = Math.min(minLeft, r.left - sheetRect.left);
                       maxRight = Math.max(maxRight, r.right - sheetRect.left);
@@ -167,10 +177,20 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     }
 
                     const srcNote = gNote.sourceNote;
+                    if (srcNote?.isRest?.()) continue;
+
                     const halfTone = srcNote?.halfTone;
-                    const midi = typeof halfTone === "number" ? Math.round(halfTone) : null;
-                    const matchedMeta =
-                      midi !== null ? reviewLookup.get(`${mNumber}:${midi}`) : undefined;
+                    const midi = typeof halfTone === "number" ? Math.round(halfTone) + 12 : null;
+                    let matchedMeta: NoteMetadata | undefined;
+                    if (midi !== null) {
+                      const lookupKey = `${mNumber}:${midi}`;
+                      const queue = reviewQueues.get(lookupKey);
+                      if (queue && queue.length > 0) {
+                        const used = consumedCounts.get(lookupKey) ?? 0;
+                        matchedMeta = queue[Math.min(used, queue.length - 1)];
+                        consumedCounts.set(lookupKey, used + 1);
+                      }
+                    }
 
                     // Color bass staff notes & review notes cleanly
                     const isBass = sIdx === 1;
@@ -180,16 +200,17 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                       ? "#3B6E8C"
                       : null;
                     if (colorHex) {
-                      svgEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
+                      liveEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
                         node.setAttribute("fill", colorHex);
                         node.setAttribute("stroke", colorHex);
                       });
                     }
 
                     if (matchedMeta) {
-                      noteElMap.set(matchedMeta.id, svgEl);
-                      svgEl.style.cursor = "pointer";
-                      svgEl.onclick = (ev) => {
+                      noteElMap.set(matchedMeta.id, liveEl);
+                      liveEl.dataset.noteId = matchedMeta.id;
+                      liveEl.style.cursor = "pointer";
+                      liveEl.onclick = (ev) => {
                         ev.stopPropagation();
                         onSelectNote(matchedMeta);
                       };
@@ -229,7 +250,6 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             }
           }
         }
-
         measureGeometryRef.current = measureGeo;
         noteElementMapRef.current = noteElMap;
       } catch (err) {

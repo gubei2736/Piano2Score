@@ -63,6 +63,21 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "backend",
+        "to": "backend_pkg/backend",
+        "filter": [
+          "**/*.py",
+          "benchmarks/synthetic_fixtures/**/*"
+        ]
+      },
+      {
+        "from": "resources/python-runtime",
+        "to": "python-runtime",
+        "filter": [
+          "**/*"
+        ]
       }
     ],
     "win": {
