@@ -1,0 +1,41 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+export interface BackendConfigPayload {
+  baseUrl: string;
+  token: string;
+}
+
+export interface SaveFileResult {
+  canceled: boolean;
+  filePath?: string;
+}
+
+export interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+contextBridge.exposeInMainWorld("piano2score", {
+  getBackendConfig: (): Promise<BackendConfigPayload> =>
+    ipcRenderer.invoke("p2s:get-backend-config"),
+
+  selectAudioFile: (): Promise<string | null> =>
+    ipcRenderer.invoke("p2s:select-audio-file"),
+
+  exportPdf: (defaultFilename?: string): Promise<SaveFileResult> =>
+    ipcRenderer.invoke("p2s:export-pdf", defaultFilename),
+
+  saveTextFile: (
+    defaultFilename: string,
+    filters: FileFilter[],
+    content: string
+  ): Promise<SaveFileResult> =>
+    ipcRenderer.invoke("p2s:save-text-file", defaultFilename, filters, content),
+
+  saveBinaryFile: (
+    defaultFilename: string,
+    filters: FileFilter[],
+    bytes: Uint8Array
+  ): Promise<SaveFileResult> =>
+    ipcRenderer.invoke("p2s:save-binary-file", defaultFilename, filters, bytes),
+});

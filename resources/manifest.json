@@ -1,0 +1,26 @@
+{
+  "transkun_v2.pt": {
+    "sha256": "50a80010effc2a59ffcd068a95cd2b29bd7f23a27a3515bc3ccd209c89a3d44c",
+    "license": "MIT"
+  },
+  "beat_this_final0.ckpt": {
+    "sha256": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331",
+    "license": "MIT"
+  },
+  "ffmpeg_win64_lgpl_shared": {
+    "archive": "ffmpeg-n8.1.3-35-gf1acb0a266-win64-lgpl-shared-8.1.zip",
+    "archive_sha256": "f7697c270197c04bf72759c65ada64fcaea663bcb80767c390752d2412ea2dcf",
+    "license": "LGPLv2.1",
+    "files": {
+      "swresample-6.dll": "eb308a3bb0d843a0db001fd1e8df7967471b0678562c823d26191332b1573aa2",
+      "avfilter-11.dll": "a3d7255b57fa2076ecb17fa83dffe5c95df7b50622bebdff7ebaadf15b532954",
+      "avutil-60.dll": "7a79145307f18b706048ce2352c2ffb504f4144bf4e0043840183e88e59eb7d9",
+      "avformat-62.dll": "9de269310d55799c7935d41d687788c62296f42762e57017d10092313d27596f",
+      "ffmpeg.exe": "6de2d2bc582d24de2c17668af6a20488b8f7ab5920a84429930f1b1ac68dc97e",
+      "swscale-9.dll": "d35ada265eedcf3cb607c10078cf187fcfce667c5a5f93ed9d4947b6a7d9f6b5",
+      "avdevice-62.dll": "d456e87c07bf51e1b10b541a84d80740411a73f4235b59376821b228406979e2",
+      "avcodec-62.dll": "960cd04d340d306d42c3ab44c509afaab909b6ea5fb43bbebd0f46c0e28d7b59",
+      "LICENSE.txt": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
+    }
+  }
+}

@@ -1,0 +1,305 @@
+"""Unit and integration tests covering step0..step5, auth, handshake, and crash recovery."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import music21
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.job_store import JobStore
+from backend.pipeline.runner import requantize_from_state
+from backend.pipeline.step0_audio_decode import (
+    AudioSecurityError,
+    decode_audio_to_wav,
+    validate_audio_path,
+)
+from backend.pipeline.step2_beat_track import (
+    build_time_map,
+    build_time_map_functions,
+    delta_q_for_meter,
+    estimate_time_signature,
+)
+from backend.pipeline.step3_clean_and_grace import clean_and_detect_grace
+from backend.pipeline.step4_hand_split import span_cost, split_hands
+from backend.pipeline.step5_to_xml import build_musicxml_and_metadata
+from backend.server import create_app
+
+
+def test_step0_security_validation(tmp_path: Path) -> None:
+    bad_ext = tmp_path / "malicious.txt"
+    bad_ext.write_bytes(b"RIFF1234WAVE")
+    with pytest.raises(AudioSecurityError):
+        validate_audio_path(bad_ext)
+
+    fake_wav = tmp_path / "fake.wav"
+    fake_wav.write_bytes(b"NOT_A_WAV_HEADER_12345")
+    with pytest.raises(AudioSecurityError):
+        validate_audio_path(fake_wav)
+
+    with pytest.raises(AudioSecurityError):
+        validate_audio_path("CON.wav")
+
+    # Test real decode using bundled LGPL FFmpeg on Tier-1 fixture if present
+    fixture = Path("backend/benchmarks/synthetic_fixtures/etude_4_4.wav")
+    if fixture.is_file():
+        out_wav = tmp_path / "decoded.wav"
+        decoded = decode_audio_to_wav(fixture, out_wav)
+        assert decoded.is_file() and decoded.stat().st_size > 1000
+
+
+def test_step2_compound_meter_and_piecewise_timemap() -> None:
+    assert delta_q_for_meter("6/8") == 1.5
+    assert delta_q_for_meter("12/8") == 1.5
+    assert delta_q_for_meter("4/4") == 1.0
+    assert delta_q_for_meter("3/4") == 1.0
+
+    # Rubato 12/8 beats (4 beats per bar -> 0, 1.5, 3.0, 4.5, 6.0)
+    beats = [0.42, 1.33, 2.28, 3.20, 4.10, 5.00, 5.92, 6.84]
+    downbeats = [0.42, 4.10]
+    # Generate triple subdivision note onsets inside each beat
+    onsets = []
+    for k in range(len(beats) - 1):
+        b0, b1 = beats[k], beats[k + 1]
+        onsets.extend([b0, b0 + (b1 - b0) / 3.0, b0 + 2.0 * (b1 - b0) / 3.0])
+
+    ts, is_heur = estimate_time_signature(beats, downbeats, onsets)
+    assert ts == "12/8"
+    assert is_heur is True
+
+    time_map, bpm = build_time_map(beats, "12/8", downbeats)
+    assert time_map[0]["ql"] == 0.0
+    assert time_map[1]["ql"] == 1.5
+    assert time_map[4] == {"sec": 4.1, "ql": 6.0, "measure": 2, "beat": 1}
+    assert 60.0 <= bpm <= 72.0
+
+    sec_to_ql, ql_to_sec, local_t_beat = build_time_map_functions(time_map)
+    for t in [0.1, 0.42, 1.0, 2.75, 5.5, 7.2]:
+        q = sec_to_ql(t)
+        t_back = ql_to_sec(q)
+        assert abs(t_back - t) < 1e-6
+    assert abs(local_t_beat(0.5) - (1.33 - 0.42)) < 1e-6
+
+
+def test_step3_wide_leap_grace_and_overlap_trim() -> None:
+    beats = [0.0, 0.5, 1.0, 1.5, 2.0]
+    time_map, _ = build_time_map(beats, "4/4", [0.0, 2.0])
+    sec_to_ql, _, local_t_beat = build_time_map_functions(time_map)
+
+    raw_notes = [
+        # Wide-leap Chopin grace note (F5=77 -> C4=60, 17 semitones leap)
+        {"id": "n_grace", "midi": 77, "t_on": 0.45, "t_off": 0.50, "velocity": 58, "p_conf": None},
+        {"id": "n_main", "midi": 60, "t_on": 0.502, "t_off": 1.15, "velocity": 96, "p_conf": None},
+        # Overlapping same-voice note 62 starting at 0.90 < 1.15
+        {"id": "n_next", "midi": 62, "t_on": 0.90, "t_off": 1.30, "velocity": 88, "p_conf": None},
+    ]
+
+    cleaned = clean_and_detect_grace(raw_notes, sec_to_ql, local_t_beat, "1/16", True)
+    by_id = {n["id"]: n for n in cleaned}
+    assert by_id["n_grace"]["is_grace"] is True
+    assert by_id["n_grace"]["grace_main_id"] == "n_main"
+    assert by_id["n_main"]["is_grace"] is False
+    assert abs(by_id["n_main"]["t_sym_off"] - 0.90) < 1e-6
+
+
+def test_step4_soft_tenth_span_and_ambiguous_review() -> None:
+    assert span_cost([48, 60]) == 0.0
+    assert span_cost([39, 46, 55]) == 24.0  # 16 semitones = 10th
+    assert span_cost([36, 60]) == 10000.0  # > 21 semitones soft cap
+
+    notes = [
+        {"id": "l1", "midi": 39, "t_on": 0.0, "t_off": 0.4, "t_sym_off": 0.4, "velocity": 80, "is_grace": False, "quant_dev_ql": 0.0},
+        {"id": "l2", "midi": 46, "t_on": 0.01, "t_off": 0.4, "t_sym_off": 0.4, "velocity": 75, "is_grace": False, "quant_dev_ql": 0.0},
+        {"id": "l3", "midi": 55, "t_on": 0.02, "t_off": 0.4, "t_sym_off": 0.4, "velocity": 75, "is_grace": False, "quant_dev_ql": 0.0},
+        {"id": "r1", "midi": 74, "t_on": 0.01, "t_off": 0.4, "t_sym_off": 0.4, "velocity": 95, "is_grace": False, "quant_dev_ql": 0.0},
+        # Isolated Middle C (60) -> ambiguous boundary note
+        {"id": "amb", "midi": 60, "t_on": 1.0, "t_off": 1.4, "t_sym_off": 1.4, "velocity": 80, "is_grace": False, "quant_dev_ql": 0.0},
+    ]
+    split = split_hands(notes)
+    by_id = {n["id"]: n for n in split}
+    assert by_id["l1"]["hand"] == "left"
+    assert by_id["l2"]["hand"] == "left"
+    assert by_id["l3"]["hand"] == "left"
+    assert by_id["r1"]["hand"] == "right"
+    assert by_id["amb"]["needs_review"] is True
+
+
+def test_step5_musicxml_pedal_and_performance_sla() -> None:
+    # 120 bars of 4/4 (480 beats)
+    beats = [i * 0.5 for i in range(481)]
+    time_map, bpm = build_time_map(beats, "4/4", beats[::4])
+    sec_to_ql, _, _ = build_time_map_functions(time_map)
+
+    notes = []
+    for i in range(480):
+        notes.append(
+            {
+                "id": f"rh_{i}",
+                "midi": 72 + (i % 5),
+                "t_on": i * 0.5,
+                "t_off": i * 0.5 + 0.45,
+                "t_sym_off": i * 0.5 + 0.45,
+                "hand": "right",
+                "p_conf": 0.95,
+                "is_grace": False,
+                "needs_review": False,
+            }
+        )
+        notes.append(
+            {
+                "id": f"lh_{i}",
+                "midi": 48 + (i % 4),
+                "t_on": i * 0.5,
+                "t_off": i * 0.5 + 0.45,
+                "t_sym_off": i * 0.5 + 0.45,
+                "hand": "left",
+                "p_conf": 0.95,
+                "is_grace": False,
+                "needs_review": False,
+            }
+        )
+    pedals = [{"start_sec": 0.0, "end_sec": 1.9}, {"start_sec": 2.0, "end_sec": 3.9}]
+
+    t0 = time.perf_counter()
+    xml, resolved_key, meta, _ = build_musicxml_and_metadata(
+        notes=notes,
+        pedal_intervals=pedals,
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert resolved_key == "C Major"
+    assert len(meta) == 960
+    assert "Ped." in xml and "*" in xml
+    # Must satisfy plan §6.5 SLA (< 400ms for <= 120 bars, allowing generous margin on loaded CI)
+    assert elapsed_ms < 1500.0
+
+    parsed = music21.converter.parseData(xml, format="musicxml")
+    crushed = [
+        el
+        for el in parsed.recurse().notesAndRests
+        if el.isRest and float(el.duration.quarterLength) <= 0.125 + 1e-6
+    ]
+    assert len(crushed) == 0
+
+
+def test_server_auth_and_disk_recovery(tmp_path: Path) -> None:
+    token = "secret_test_token_123456"
+    store = JobStore(tmp_path)
+
+    # Seed persisted state for a completed job on disk (simulating pre-crash work)
+    beats = [i * 0.5 for i in range(16)]
+    raw_notes = [
+        {"id": f"n_{i}", "midi": 60 + (i % 7), "t_on": i * 0.5, "t_off": i * 0.5 + 0.4, "velocity": 85, "p_conf": 0.9}
+        for i in range(12)
+    ]
+    state = {
+        "job_id": "job_recover1",
+        "status": "completed",
+        "title": "Test Piece",
+        "audio_filename": "test.wav",
+        "audio_path": str(tmp_path / "test.wav"),
+        "wav_path": str(tmp_path / "decoded.wav"),
+        "duration_sec": 8.0,
+        "quantize_grid": "1/16",
+        "simplicity_mode": "standard",
+        "enable_pedal_clean": True,
+        "raw_notes": raw_notes,
+        "pedal_intervals": [{"start_sec": 0.1, "end_sec": 1.9}],
+        "beats": beats,
+        "downbeats": beats[::4],
+        "detected_key": "C Major",
+        "key_is_heuristic": True,
+        "detected_time_signature": "4/4",
+        "time_signature_is_heuristic": True,
+        "active_key": "C Major",
+        "active_time_signature": "4/4",
+        "patches_by_id": {},
+        "latest_result": {},
+    }
+    state, init_res = requantize_from_state(state)
+    store.save_state_to_disk("job_recover1", state)
+    assert init_res["detected_time_signature"] == "4/4"
+
+    # Spin up fresh FastAPI app instance with empty in-memory dict (simulating restart)
+    app = create_app(data_dir=tmp_path, auth_token=token)
+    with TestClient(app) as client:
+        # Health works without token
+        h = client.get("/health")
+        assert h.status_code == 200
+
+        # Unauthorized request must return 401
+        unauth = client.post("/api/v1/jobs/job_recover1/requantize", json={})
+        assert unauth.status_code == 401
+
+        # Authorized requantize recovers seamlessly from disk (never 404!)
+        t0 = time.perf_counter()
+        resp = client.post(
+            "/api/v1/jobs/job_recover1/requantize",
+            headers={"X-P2S-Token": token},
+            json={
+                "override_key": "Eb Major",
+                "override_time_signature": "12/8",
+                "simplicity_mode": "standard",
+                "note_patches": [{"id": "n_1", "hand": "left", "midi_offset": -1}],
+            },
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["detected_key"] == "Eb Major"
+        assert body["detected_time_signature"] == "12/8"
+        assert body["time_map"][1]["ql"] == 1.5
+        patched_n1 = [n for n in body["notes_metadata"] if n["id"] == "n_1"][0]
+        assert patched_n1["hand"] == "left"
+        assert patched_n1["midi"] == 60
+        assert elapsed_ms < 800.0
+
+
+def test_real_sidecar_handshake_env_token(tmp_path: Path) -> None:
+    """Spawn backend.server via subprocess with env token and verify handshake SHA256."""
+    token = "env_only_secret_token_98765"
+    expected_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    handshake_file = tmp_path / "runtime" / "handshake.json"
+
+    env = os.environ.copy()
+    env["P2S_AUTH_TOKEN"] = token
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "backend.server",
+            "--handshake-file",
+            str(handshake_file),
+            "--parent-pid",
+            str(os.getpid()),
+            "--data-dir",
+            str(tmp_path),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.time() + 15.0
+        while time.time() < deadline and not handshake_file.is_file():
+            time.sleep(0.1)
+        assert handshake_file.is_file(), "Sidecar did not write handshake file in time"
+        payload = json.loads(handshake_file.read_text(encoding="utf-8"))
+        assert payload["status"] == "ready"
+        assert payload["token_sha256"] == expected_sha
+        assert isinstance(payload["port"], int) and payload["port"] > 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

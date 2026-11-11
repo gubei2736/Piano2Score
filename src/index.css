@@ -1,0 +1,155 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-workbench: #efece6;
+  --bg-panel: #f8f7f4;
+  --bg-paper: #fcfbf9;
+  --border-subtle: #e2dfd7;
+  --ink-primary: #1c1b18;
+  --ink-muted: #6f6c64;
+  --accent-primary: #2c5e4f;
+  --accent-primary-hover: #234b3f;
+  --accent-amber: #c87d20;
+  --accent-lh: #3b6e8c;
+  --canvas-dot: #d8d4cc;
+  --sheet-shadow: 0 12px 34px -6px rgba(0, 0, 0, 0.16), 0 0 0 1px rgba(128, 125, 118, 0.14);
+  --scrollbar-thumb: #d0ccc2;
+}
+
+.theme-dark {
+  --bg-workbench: #121211;
+  --bg-panel: #1b1b19;
+  --bg-paper: #1f1f1c;
+  --border-subtle: #2c2b28;
+  --ink-primary: #ece9e2;
+  --ink-muted: #9e9a90;
+  --accent-primary: #3d856f;
+  --accent-primary-hover: #32705d;
+  --accent-amber: #e59838;
+  --accent-lh: #64a0c4;
+  --canvas-dot: #262623;
+  --sheet-shadow: 0 18px 42px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --scrollbar-thumb: #3a3935;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-workbench);
+  color: var(--ink-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono-num {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.serif-music {
+  font-family: "Noto Serif SC", Georgia, serif;
+}
+
+.workbench-canvas {
+  background-color: var(--bg-workbench);
+  background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.score-sheet {
+  background-color: var(--bg-paper);
+  box-shadow: var(--sheet-shadow);
+  color: var(--ink-primary);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.score-sheet.force-light-paper {
+  --bg-paper: #faf8f5;
+  --ink-primary: #1c1b18;
+  --ink-muted: #6f6c64;
+  --accent-lh: #3b6e8c;
+  --accent-amber: #c87d20;
+  background-color: #faf8f5;
+  color: #1c1b18;
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+/* OSMD SVG dark-mode harmonization when paper is dark */
+.theme-dark .score-sheet:not(.force-light-paper) svg text,
+.theme-dark .score-sheet:not(.force-light-paper) svg path,
+.theme-dark .score-sheet:not(.force-light-paper) svg rect {
+  filter: invert(0.92) hue-rotate(180deg);
+}
+
+/* Dedicated print layout for Chromium webContents.printToPDF */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-container,
+  .workbench-canvas {
+    display: block !important;
+    overflow: visible !important;
+    height: auto !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .score-sheet {
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    transform: none !important;
+  }
+
+  .score-sheet svg text,
+  .score-sheet svg path,
+  .score-sheet svg rect {
+    filter: none !important;
+  }
+
+  .osmd-cursor-overlay,
+  .note-review-highlight {
+    display: none !important;
+  }
+}

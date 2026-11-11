@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Piano2Score UI 设计规范与交互原型参考</title>
+  <style>
+    :root {
+      --bg-workbench: #EFECE6;
+      --bg-panel: #F8F7F4;
+      --bg-paper: #FCFBF9;
+      --border-subtle: #E2DFD7;
+      --ink-primary: #1C1B18;
+      --ink-muted: #6F6C64;
+      --accent-primary: #2C5E4F;
+      --accent-primary-hover: #234B3F;
+      --accent-amber: #C87D20;
+      --accent-lh: #3B6E8C;
+      --canvas-dot: #D8D4CC;
+    }
+    body.theme-dark {
+      --bg-workbench: #121211;
+      --bg-panel: #1B1B19;
+      --bg-paper: #1F1F1C;
+      --border-subtle: #2C2B28;
+      --ink-primary: #ECE9E2;
+      --ink-muted: #9E9A90;
+      --accent-primary: #3D856F;
+      --accent-amber: #E59838;
+      --accent-lh: #64A0C4;
+      --canvas-dot: #262623;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      background: var(--bg-workbench);
+      color: var(--ink-primary);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .mono-num { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    .serif-music { font-family: 'Noto Serif SC', Georgia, serif; }
+    header {
+      height: 56px;
+      padding: 0 20px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+    }
+    .layout {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    .sidebar-left {
+      width: 224px;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .center-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .canvas {
+      flex: 1;
+      padding: 24px;
+      overflow: auto;
+      background-color: var(--bg-workbench);
+      background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .score-sheet {
+      max-width: 880px;
+      margin: 0 auto;
+      background: var(--bg-paper);
+      border-radius: 12px;
+      padding: 28px 32px;
+      box-shadow: 0 12px 34px -6px rgba(0,0,0,0.16), 0 0 0 1px rgba(128,125,118,0.14);
+    }
+    .bottom-strip {
+      height: 112px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+      padding: 10px 20px;
+      font-size: 11px;
+      color: var(--ink-muted);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .sidebar-right {
+      width: 320px;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-subtle);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .btn-primary {
+      background: var(--accent-primary);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .badge-amber {
+      background: rgba(200, 125, 32, 0.14);
+      color: var(--accent-amber);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Piano2Score</strong> · UI 极简三栏工作台规范参考</div>
+    <div class="mono-num">第 4 小节 | 00:27.2 · 原曲 + 五线谱同听</div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn-primary" onclick="document.body.classList.toggle('theme-dark')">切换浅/深工作台</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar-left">
+      <div>
+        <div style="color:var(--ink-muted);font-weight:600;margin-bottom:8px;">工作台曲目 / 小节快速跳转</div>
+        <div style="padding:6px 0;">第 1 小节 (m.1) · 已对齐</div>
+        <div style="padding:6px 0;">第 2 小节 (m.2) <span class="badge-amber">#1 待确认</span></div>
+        <div style="padding:6px 0;">第 3 小节 (m.3) · 已对齐</div>
+        <div style="padding:6px 0;">第 4 小节 (m.4) <span class="badge-amber">#2 待确认</span></div>
+      </div>
+      <div style="color:var(--ink-muted);font-size:11px;">
+        <div>● 高音谱表 (右手主色)</div>
+        <div style="color:var(--accent-lh);">● 低音谱表 (雾霾蓝)</div>
+        <div style="color:var(--accent-amber);">● AI 待确认音符 (琥珀金)</div>
+      </div>
+    </aside>
+    <div class="center-col">
+      <div class="canvas">
+        <div class="score-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1px solid var(--border-subtle);padding-bottom:12px;">
+            <div>
+              <div class="serif-music" style="font-size:22px;font-weight:700;">Nocturne in Eb Major, Op. 9 No. 2</div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">调号：Eb Major · 拍号：12/8 · 速度：♩. = 66</div>
+            </div>
+            <div class="serif-music" style="font-size:13px;">Frédéric Chopin</div>
+          </div>
+          <p style="font-size:12px;color:var(--ink-muted);margin-top:20px;">
+            实际渲染由 OpenSheetMusicDisplay 1.8.x 完成，支持点击音符弹出悬浮编辑栏（换左/右手、升/降半音、删除）及 @media print 矢量 PDF 打印。
+          </p>
+        </div>
+      </div>
+      <div class="bottom-strip">
+        <div style="display:flex;justify-content:space-between;">
+          <span>原曲声波与踏板对照轨 (点击任意小节可直接跳转试听)</span>
+          <span>底部翡翠绿条 = 延音踏板区间（已自动切齐粘连音尾）</span>
+        </div>
+        <div style="height:8px;border-radius:999px;background:rgba(44,94,79,0.35);"></div>
+      </div>
+    </div>
+    <aside class="sidebar-right">
+      <div>
+        <div style="font-weight:600;margin-bottom:8px;">乐谱全局设定 & AI 待确认校对流</div>
+        <p style="color:var(--ink-muted);line-height:1.6;">
+          包含调号、拍号、谱面繁简度切换，以及针对倚音候选 / 左右手交界区 / 低置信度音符的一键试听与采用卡片。
+        </p>
+      </div>
+      <div style="display:flex;justify-content:space-between;color:var(--ink-muted);font-size:11px;">
+        <span>AI 准确率预估: 98.2%</span>
+        <span class="mono-num">Transkun V2</span>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>

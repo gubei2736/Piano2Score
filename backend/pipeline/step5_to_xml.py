@@ -1,0 +1,473 @@
+"""Step 5: Build dual-staff MusicXML (and split-hand MIDI) via music21 / pretty_midi."""
+
+from __future__ import annotations
+
+import io
+import math
+from collections import defaultdict
+from typing import Any, Callable, Optional
+
+import music21
+from music21 import chord, clef, expressions, key, meter, note, stream, tempo, tie
+from music21.musicxml import m21ToXml
+import pretty_midi
+
+
+COMPOUND_METERS = {"6/8", "9/8", "12/8"}
+
+
+def parse_time_signature(ts_str: str) -> tuple[int, int, float]:
+    """Return (numerator, denominator, measure_quarter_length) from a time signature string."""
+    try:
+        num_s, den_s = ts_str.strip().split("/")
+        num = int(num_s)
+        den = int(den_s)
+        bar_ql = num * (4.0 / den)
+        if bar_ql <= 0:
+            raise ValueError
+        return num, den, bar_ql
+    except Exception:
+        return 4, 4, 4.0
+
+
+def format_key_name(k_obj: key.Key) -> str:
+    """Format a music21 Key object into UI-friendly string such as 'Eb Major' or 'C Minor'."""
+    tonic_name = k_obj.tonic.name.replace("-", "b")
+    mode_name = k_obj.mode.capitalize() if k_obj.mode else "Major"
+    return f"{tonic_name} {mode_name}"
+
+
+def parse_key_string(key_str: str) -> key.Key:
+    """Parse strings like 'Eb Major', 'C# Minor', 'F# major' into music21.key.Key."""
+    cleaned = key_str.strip()
+    parts = cleaned.split()
+    tonic_part = parts[0] if parts else "C"
+    mode_part = parts[1].lower() if len(parts) > 1 else "major"
+    # Convert ASCII flat 'b' to music21 '-' (e.g., Eb -> E-, Bb -> B-, while leaving B alone)
+    if len(tonic_part) >= 2 and tonic_part[1] == "b":
+        tonic_part = tonic_part[0] + "-" + tonic_part[2:]
+    return key.Key(tonic_part, mode_part)
+
+
+def estimate_key_signature(notes: list[dict[str, Any]]) -> str:
+    """Estimate global key signature via Krumhansl-Schmuckler on duration-weighted notes."""
+    active = [n for n in notes if not n.get("deleted", False)]
+    if not active:
+        return "C Major"
+    s = stream.Stream()
+    for item in active:
+        n_obj = note.Note(int(item["midi"]))
+        dur = max(0.25, float(item.get("duration_ql", 0.5)))
+        n_obj.duration = music21.duration.Duration(dur)
+        s.append(n_obj)
+    try:
+        estimated = s.analyze("key")
+        if isinstance(estimated, key.Key):
+            return format_key_name(estimated)
+    except Exception:
+        pass
+    return "C Major"
+
+
+def _snap_to_grid(val: float, grid_ql: float) -> float:
+    return round(val / grid_ql) * grid_ql
+
+
+def _make_note_or_chord(
+    pitches: list[int],
+    dur_ql: float,
+    tie_type: Optional[str] = None,
+) -> note.NotRest:
+    unique_pitches = sorted(set(pitches))
+    if len(unique_pitches) == 1:
+        el: note.NotRest = note.Note(unique_pitches[0])
+    else:
+        el = chord.Chord(unique_pitches)
+    el.duration = music21.duration.Duration(dur_ql)
+    if tie_type is not None:
+        el.tie = tie.Tie(tie_type)
+    return el
+
+
+def _decompose_clean_duration(dur_ql: float, grid_ql: float) -> float:
+    """Snap duration to a clean multiple of grid_ql >= grid_ql."""
+    snapped = max(grid_ql, _snap_to_grid(dur_ql, grid_ql))
+    return round(snapped, 6)
+
+
+def _fill_measure_rests(
+    m: stream.Measure,
+    bar_ql: float,
+    occupied_spans: list[tuple[float, float]],
+) -> None:
+    """Insert exact rests into uncovered gaps inside a single measure."""
+    if not occupied_spans:
+        r = note.Rest()
+        r.duration = music21.duration.Duration(bar_ql)
+        m.insert(0.0, r)
+        return
+
+    # Merge overlapping spans within the measure
+    sorted_spans = sorted(occupied_spans, key=lambda x: (x[0], x[1]))
+    merged: list[list[float]] = []
+    for s, e in sorted_spans:
+        s = max(0.0, min(bar_ql, s))
+        e = max(s, min(bar_ql, e))
+        if e - s <= 1e-6:
+            continue
+        if not merged or s > merged[-1][1] + 1e-6:
+            merged.append([s, e])
+        else:
+            merged[-1][1] = max(merged[-1][1], e)
+
+    cursor = 0.0
+    for s, e in merged:
+        if s - cursor > 1e-4:
+            gap = round(s - cursor, 6)
+            r = note.Rest()
+            r.duration = music21.duration.Duration(gap)
+            m.insert(cursor, r)
+        cursor = max(cursor, e)
+
+    if bar_ql - cursor > 1e-4:
+        gap = round(bar_ql - cursor, 6)
+        r = note.Rest()
+        r.duration = music21.duration.Duration(gap)
+        m.insert(cursor, r)
+
+
+def _populate_hand_part(
+    part: stream.Part,
+    hand_notes: list[dict[str, Any]],
+    total_measures: int,
+    bar_ql: float,
+    grid_ql: float,
+    ts_str: str,
+    key_obj: key.Key,
+    clef_obj: clef.Clef,
+    average_bpm: float,
+    is_treble: bool,
+    simplicity_mode: str,
+    pedal_intervals_ql: list[tuple[float, float]],
+) -> None:
+    """Populate a treble or bass Part directly by measure to avoid slow auto-quantize."""
+    measures: dict[int, stream.Measure] = {}
+    spans_by_measure: dict[int, list[tuple[float, float]]] = defaultdict(list)
+
+    for m_idx in range(1, total_measures + 1):
+        m = stream.Measure(number=m_idx)
+        if m_idx == 1:
+            m.insert(0.0, clef_obj)
+            m.insert(0.0, key.Key(key_obj.tonic, key_obj.mode))
+            m.insert(0.0, meter.TimeSignature(ts_str))
+            if is_treble:
+                # For compound meters mark dotted quarter tactus BPM, else quarter BPM
+                referent = 1.5 if ts_str in COMPOUND_METERS else 1.0
+                mm = tempo.MetronomeMark(number=round(average_bpm, 1), referent=referent)
+                m.insert(0.0, mm)
+        measures[m_idx] = m
+
+    # Separate grace notes and regular notes
+    regular = [n for n in hand_notes if not n.get("is_grace", False)]
+    graces = [n for n in hand_notes if n.get("is_grace", False)]
+
+    # Group simultaneous regular notes (identical snapped onset) into chords
+    # and resolve tiny same-voice overlaps cleanly to prevent crushed rests.
+    by_onset: dict[float, list[dict[str, Any]]] = defaultdict(list)
+    for item in regular:
+        q_on = max(0.0, _snap_to_grid(float(item["onset_ql"]), grid_ql))
+        q_dur = _decompose_clean_duration(float(item["duration_ql"]), grid_ql)
+        # In simplified mode keep durations >= 0.5 ql where appropriate
+        if simplicity_mode == "simplified":
+            q_dur = max(0.5, _snap_to_grid(q_dur, 0.5))
+        entry = dict(item)
+        entry["_q_on"] = round(q_on, 6)
+        entry["_q_dur"] = round(q_dur, 6)
+        by_onset[entry["_q_on"]].append(entry)
+
+    sorted_onsets = sorted(by_onset.keys())
+    for idx, q_on in enumerate(sorted_onsets):
+        group = by_onset[q_on]
+        pitches = [int(g["midi"]) for g in group]
+        # Representative duration for the chord at q_on
+        raw_dur = max(g["_q_dur"] for g in group)
+
+        # If next onset in the same hand is strictly inside raw_dur and gap would leave
+        # a single tiny grid step or overlap awkwardly, keep clean monophonic/chord flow
+        if idx + 1 < len(sorted_onsets):
+            next_on = sorted_onsets[idx + 1]
+            if next_on < q_on + raw_dur:
+                raw_dur = max(grid_ql, round(next_on - q_on, 6))
+            elif 0.0 < (next_on - (q_on + raw_dur)) <= grid_ql and grid_ql <= 0.25:
+                # Absorb 1/16 micro-gap to prevent noisy stutter rests
+                raw_dur = round(next_on - q_on, 6)
+
+        # Split across barlines with ties if duration crosses a measure boundary
+        remaining = raw_dur
+        cursor_ql = q_on
+        segments: list[tuple[int, float, float]] = []
+        while remaining > 1e-6:
+            m_num = int(cursor_ql // bar_ql) + 1
+            if m_num > total_measures:
+                break
+            offset_in_m = round(cursor_ql - (m_num - 1) * bar_ql, 6)
+            room_in_m = round(bar_ql - offset_in_m, 6)
+            seg_dur = min(remaining, room_in_m)
+            # Snap segment duration to grid if possible to eliminate sub-1/32 fragments
+            if seg_dur < grid_ql - 1e-6:
+                break
+            segments.append((m_num, offset_in_m, round(seg_dur, 6)))
+            cursor_ql = round(cursor_ql + seg_dur, 6)
+            remaining = round(remaining - seg_dur, 6)
+
+        for seg_idx, (m_num, offset_in_m, seg_dur) in enumerate(segments):
+            if len(segments) == 1:
+                t_type = None
+            elif seg_idx == 0:
+                t_type = "start"
+            elif seg_idx == len(segments) - 1:
+                t_type = "stop"
+            else:
+                t_type = "continue"
+
+            el = _make_note_or_chord(pitches, seg_dur, tie_type=t_type)
+            measures[m_num].insert(offset_in_m, el)
+            spans_by_measure[m_num].append((offset_in_m, offset_in_m + seg_dur))
+
+    # Insert grace notes (zero rhythmic duration) in standard mode or if user kept them
+    for g in graces:
+        if simplicity_mode == "simplified" and not g.get("keep_grace", False):
+            continue
+        q_on = max(0.0, _snap_to_grid(float(g["onset_ql"]), grid_ql))
+        m_num = int(q_on // bar_ql) + 1
+        if 1 <= m_num <= total_measures:
+            offset_in_m = round(q_on - (m_num - 1) * bar_ql, 6)
+            gn = note.Note(int(g["midi"]))
+            gn.duration = music21.duration.Duration(0.5)
+            gn = gn.getGrace()
+            gn.duration.slash = True
+            measures[m_num].insert(offset_in_m, gn)
+
+    # Insert high-compatibility text pedal markings (Ped. / *) on bass staff
+    if not is_treble:
+        for start_ql, end_ql in pedal_intervals_ql:
+            s_q = max(0.0, _snap_to_grid(start_ql, grid_ql))
+            e_q = max(s_q + grid_ql, _snap_to_grid(end_ql, grid_ql))
+
+            m_start = int(s_q // bar_ql) + 1
+            if 1 <= m_start <= total_measures:
+                ped_expr = expressions.TextExpression("Ped.")
+                ped_expr.style.fontStyle = "italic"
+                ped_expr.style.fontWeight = "bold"
+                ped_expr.placement = "below"
+                measures[m_start].insert(round(s_q - (m_start - 1) * bar_ql, 6), ped_expr)
+
+            m_end = int(e_q // bar_ql) + 1
+            if 1 <= m_end <= total_measures:
+                rel_expr = expressions.TextExpression("*")
+                rel_expr.style.fontStyle = "italic"
+                rel_expr.style.fontWeight = "bold"
+                rel_expr.placement = "below"
+                measures[m_end].insert(round(e_q - (m_end - 1) * bar_ql, 6), rel_expr)
+
+    # Pad uncovered intervals in each measure with exact rests
+    for m_idx in range(1, total_measures + 1):
+        _fill_measure_rests(measures[m_idx], bar_ql, spans_by_measure[m_idx])
+        part.append(measures[m_idx])
+
+
+def build_musicxml_and_metadata(
+    notes: list[dict[str, Any]],
+    pedal_intervals: list[dict[str, Any]],
+    sec_to_ql_fn: Callable[[float], float],
+    time_signature: str,
+    average_bpm: float,
+    override_key: Optional[str] = None,
+    simplicity_mode: str = "standard",
+    quantize_grid: str = "1/16",
+    title: str = "Piano2Score Transcription",
+) -> tuple[str, str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate dual-staff MusicXML and updated notes_metadata + pedal_intervals.
+
+    Returns:
+        (musicxml_content, resolved_key, updated_notes_metadata, enriched_pedals)
+    """
+    grid_ql = 0.5 if simplicity_mode == "simplified" else {"1/8": 0.5, "1/16": 0.25, "1/32": 0.125}.get(quantize_grid, 0.25)
+    _, _, bar_ql = parse_time_signature(time_signature)
+
+    active_notes: list[dict[str, Any]] = []
+    notes_metadata: list[dict[str, Any]] = []
+
+    for item in notes:
+        if item.get("deleted", False):
+            continue
+        is_grace = bool(item.get("is_grace", False))
+        if is_grace and simplicity_mode == "simplified" and not item.get("keep_grace", False):
+            continue
+
+        t_on = float(item["t_on"])
+        t_off = float(item.get("t_sym_off", item["t_off"]))
+        q_on = max(0.0, _snap_to_grid(float(sec_to_ql_fn(t_on)), grid_ql))
+        q_off_raw = float(sec_to_ql_fn(t_off))
+        dur_ql = 0.0 if is_grace else _decompose_clean_duration(max(grid_ql, q_off_raw - q_on), grid_ql)
+
+        midi_val = max(21, min(108, int(item["midi"])))
+        pitch_name = music21.pitch.Pitch(midi_val).nameWithOctave.replace("-", "b")
+
+        m_num = int(q_on // bar_ql) + 1
+        offset_in_m = q_on - (m_num - 1) * bar_ql
+        beat_ql = 1.5 if time_signature in COMPOUND_METERS else 1.0
+        beat_in_m = round(1.0 + offset_in_m / beat_ql, 2)
+
+        enriched = dict(item)
+        enriched["midi"] = midi_val
+        enriched["pitch"] = pitch_name
+        enriched["onset_ql"] = round(q_on, 6)
+        enriched["duration_ql"] = round(dur_ql, 6)
+        enriched["measure"] = m_num
+        enriched["beat"] = beat_in_m
+        active_notes.append(enriched)
+
+        notes_metadata.append(
+            {
+                "id": str(item["id"]),
+                "pitch": pitch_name,
+                "midi": midi_val,
+                "measure": m_num,
+                "beat": beat_in_m,
+                "onset_sec": round(t_on, 4),
+                "duration_ql": round(dur_ql, 4),
+                "hand": item.get("hand", "right"),
+                "confidence": round(float(item.get("p_conf", 0.9)), 4),
+                "needs_review": bool(item.get("needs_review", False)),
+                "is_grace": is_grace,
+                "review_reason": item.get("review_reason"),
+                "review_detail": item.get("review_detail"),
+                "deleted": False,
+            }
+        )
+
+    # Enrich pedal intervals with ql coordinates
+    enriched_pedals: list[dict[str, Any]] = []
+    pedal_intervals_ql: list[tuple[float, float]] = []
+    for ped in pedal_intervals:
+        s_sec = float(ped["start_sec"])
+        e_sec = float(ped["end_sec"])
+        if e_sec <= s_sec + 0.05:
+            continue
+        s_ql = max(0.0, float(sec_to_ql_fn(s_sec)))
+        e_ql = max(s_ql + grid_ql, float(sec_to_ql_fn(e_sec)))
+        pedal_intervals_ql.append((s_ql, e_ql))
+        enriched_pedals.append(
+            {
+                "start_sec": round(s_sec, 4),
+                "end_sec": round(e_sec, 4),
+                "start_ql": round(s_ql, 4),
+                "end_ql": round(e_ql, 4),
+            }
+        )
+
+    # Resolve key signature
+    if override_key and override_key.strip():
+        key_obj = parse_key_string(override_key)
+        resolved_key = format_key_name(key_obj)
+    else:
+        resolved_key = estimate_key_signature(active_notes)
+        key_obj = parse_key_string(resolved_key)
+
+    max_end_ql = max(
+        [n["onset_ql"] + max(n["duration_ql"], grid_ql) for n in active_notes] or [bar_ql]
+    )
+    total_measures = max(1, int(math.ceil(max_end_ql / bar_ql)))
+
+    score = stream.Score()
+    score.metadata = music21.metadata.Metadata(title=title)
+
+    rh_part = stream.Part(id="RH")
+    rh_part.partName = "Piano (Right Hand)"
+    lh_part = stream.Part(id="LH")
+    lh_part.partName = "Piano (Left Hand)"
+
+    rh_notes = [n for n in active_notes if n.get("hand", "right") == "right"]
+    lh_notes = [n for n in active_notes if n.get("hand", "right") == "left"]
+
+    _populate_hand_part(
+        part=rh_part,
+        hand_notes=rh_notes,
+        total_measures=total_measures,
+        bar_ql=bar_ql,
+        grid_ql=grid_ql,
+        ts_str=time_signature,
+        key_obj=key_obj,
+        clef_obj=clef.TrebleClef(),
+        average_bpm=average_bpm,
+        is_treble=True,
+        simplicity_mode=simplicity_mode,
+        pedal_intervals_ql=pedal_intervals_ql,
+    )
+    _populate_hand_part(
+        part=lh_part,
+        hand_notes=lh_notes,
+        total_measures=total_measures,
+        bar_ql=bar_ql,
+        grid_ql=grid_ql,
+        ts_str=time_signature,
+        key_obj=key_obj,
+        clef_obj=clef.BassClef(),
+        average_bpm=average_bpm,
+        is_treble=False,
+        simplicity_mode=simplicity_mode,
+        pedal_intervals_ql=pedal_intervals_ql,
+    )
+
+    score.insert(0.0, rh_part)
+    score.insert(0.0, lh_part)
+
+    # Group RH & LH into a Piano Grand Staff brace
+    piano_group = music21.layout.StaffGroup(
+        [rh_part, lh_part], name="Piano", symbol="brace", barTogether=True
+    )
+    score.insert(0.0, piano_group)
+
+    exporter = m21ToXml.GeneralObjectExporter(score)
+    xml_bytes = exporter.parse()
+    musicxml_content = xml_bytes.decode("utf-8") if isinstance(xml_bytes, bytes) else str(xml_bytes)
+
+    return musicxml_content, resolved_key, notes_metadata, enriched_pedals
+
+
+def export_split_midi_bytes(
+    notes: list[dict[str, Any]],
+    pedal_intervals: list[dict[str, Any]],
+    average_bpm: float = 100.0,
+) -> bytes:
+    """Export split-hand MIDI (RH + LH tracks) with CC64 sustain pedal events."""
+    pm = pretty_midi.PrettyMIDI(initial_tempo=max(20.0, min(240.0, float(average_bpm))))
+    rh_inst = pretty_midi.Instrument(program=0, name="Right Hand")
+    lh_inst = pretty_midi.Instrument(program=0, name="Left Hand")
+
+    for item in notes:
+        if item.get("deleted", False):
+            continue
+        t_on = max(0.0, float(item["t_on"]))
+        t_off = max(t_on + 0.03, float(item.get("t_sym_off", item["t_off"])))
+        vel = max(1, min(127, int(item.get("velocity", 72))))
+        midi_pitch = max(21, min(108, int(item["midi"])))
+        pm_note = pretty_midi.Note(velocity=vel, pitch=midi_pitch, start=t_on, end=t_off)
+        if item.get("hand", "right") == "left":
+            lh_inst.notes.append(pm_note)
+        else:
+            rh_inst.notes.append(pm_note)
+
+    for ped in pedal_intervals:
+        s = max(0.0, float(ped["start_sec"]))
+        e = max(s + 0.05, float(ped["end_sec"]))
+        lh_inst.control_changes.append(pretty_midi.ControlChange(number=64, value=127, time=s))
+        lh_inst.control_changes.append(pretty_midi.ControlChange(number=64, value=0, time=e))
+
+    pm.instruments.append(rh_inst)
+    pm.instruments.append(lh_inst)
+
+    buf = io.BytesIO()
+    pm.write(buf)
+    return buf.getvalue()
