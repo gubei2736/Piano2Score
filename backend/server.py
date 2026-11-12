@@ -47,6 +47,7 @@ class NotePatchPayload(BaseModel):
     midi_offset: Optional[int] = None
     deleted: Optional[bool] = None
     keep_grace: Optional[bool] = None
+    accept_review: Optional[bool] = None
 
 
 class RequantizePayload(BaseModel):

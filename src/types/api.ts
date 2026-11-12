@@ -86,6 +86,7 @@ export interface NotePatch {
   midi_offset?: number;
   deleted?: boolean;
   keep_grace?: boolean;
+  accept_review?: boolean;
 }
 
 export interface RequantizeRequest {

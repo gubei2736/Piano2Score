@@ -2,7 +2,6 @@ import React from "react";
 import {
   Download,
   Moon,
-  Music,
   Pause,
   Play,
   Plus,
@@ -77,12 +76,11 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
       {/* Left: Brand, Track Switcher & Import */}
       <div className="flex items-center gap-2.5 min-w-0">
         <div className="flex items-center gap-2 shrink-0">
-          <div
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-white"
-            style={{ backgroundColor: "var(--accent-primary)" }}
-          >
-            <Music className="w-4 h-4" />
-          </div>
+          <img
+            src="./icon.png"
+            alt="Piano2Score Logo"
+            className="w-7 h-7 rounded-lg object-cover shrink-0 shadow-sm"
+          />
           <span className="font-semibold text-sm tracking-tight">Piano2Score</span>
         </div>
 

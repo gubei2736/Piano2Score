@@ -37,6 +37,15 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
   const wsRef = useRef<WaveSurfer | null>(null);
   const trackStripRef = useRef<HTMLDivElement | null>(null);
 
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const playbackRateRef = useRef<number>(playbackRate);
+  const audioMutedRef = useRef<boolean>(audioMuted);
+  const currentSecRef = useRef<number>(currentSec);
+  isPlayingRef.current = isPlaying;
+  playbackRateRef.current = playbackRate;
+  audioMutedRef.current = audioMuted;
+  currentSecRef.current = currentSec;
+
   // Always point WaveSurfer event handlers to latest callbacks (prevents stale isPlaying/channel closures)
   const callbacksRef = useRef({
     onWavesurferReady,
@@ -74,23 +83,27 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
       progressColor: "#2c5e4f",
       cursorColor: "#2c5e4f",
       cursorWidth: 2,
-      interact: true,
+      interact: false,
       normalize: true,
     });
 
     ws.on("ready", () => {
-      ws.setPlaybackRate(playbackRate);
-      ws.setMuted(audioMuted);
+      ws.setPlaybackRate(playbackRateRef.current);
+      ws.setMuted(audioMutedRef.current);
+      const wsDur = ws.getDuration();
+      if (currentSecRef.current > 0 && Number.isFinite(wsDur) && wsDur > 0.1) {
+        ws.setTime(Math.min(currentSecRef.current, Math.max(0, wsDur - 0.05)));
+      }
       callbacksRef.current.onWavesurferReady(ws);
+      if (isPlayingRef.current && !ws.isPlaying()) {
+        ws.play().catch(() => {});
+      }
     });
     ws.on("timeupdate", (t: number) => {
       callbacksRef.current.onAudioTimeUpdate(t);
     });
     ws.on("finish", () => {
       callbacksRef.current.onAudioFinish();
-    });
-    ws.on("interaction", (newTime: number) => {
-      callbacksRef.current.onSeekSec(newTime);
     });
 
     wsRef.current = ws;
@@ -117,10 +130,16 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
   useEffect(() => {
     const ws = wsRef.current;
     if (!ws) return;
-    if (isPlaying && !ws.isPlaying()) {
-      ws.play().catch(() => {});
-    } else if (!isPlaying && ws.isPlaying()) {
+    if (isPlaying) {
+      if (!ws.isPlaying()) {
+        ws.play().catch(() => {});
+      }
+    } else {
       ws.pause();
+      const media = ws.getMediaElement?.();
+      if (media && !media.paused) {
+        media.pause();
+      }
     }
   }, [isPlaying]);
 
@@ -171,10 +190,17 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const targetSec = ratio * effectiveDuration;
-    onSeekSec(targetSec);
-    if (wsRef.current) {
-      wsRef.current.seekTo(ratio);
+    const ws = wsRef.current;
+    const wsDur = ws?.getDuration();
+    const seekDur =
+      ws && typeof wsDur === "number" && Number.isFinite(wsDur) && wsDur > 0.1
+        ? wsDur
+        : effectiveDuration;
+    const maxPlayable = Math.max(0, seekDur - 0.05);
+    const targetSec = Math.min(ratio * seekDur, maxPlayable);
+    callbacksRef.current.onSeekSec(targetSec);
+    if (ws && isPlayingRef.current && !ws.isPlaying()) {
+      ws.play().catch(() => {});
     }
   };
 

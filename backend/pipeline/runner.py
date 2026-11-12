@@ -56,6 +56,8 @@ def _apply_patches_to_notes(
                 n["deleted"] = False
             if patch.get("keep_grace") is True:
                 n["needs_review"] = False
+            if patch.get("accept_review") is True:
+                n["needs_review"] = False
         patched.append(n)
     return patched
 

@@ -156,6 +156,8 @@ export function App(): React.ReactElement {
   const rafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
+  const isPlayingRef = useRef<boolean>(false);
+  isPlayingRef.current = isPlaying;
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -444,6 +446,11 @@ export function App(): React.ReactElement {
       lastFrameTimeRef.current = now;
 
       if (activeTrack?.audioBlobUrl && wsRef.current) {
+        const mediaEl = wsRef.current.getMediaElement?.();
+        if (mediaEl?.seeking) {
+          rafRef.current = requestAnimationFrame(tick);
+          return;
+        }
         const wsSec = wsRef.current.getCurrentTime();
         const prev = lastSynthSecRef.current;
         if (wsSec > prev + 0.0005) {
@@ -499,25 +506,42 @@ export function App(): React.ReactElement {
 
   const handleAudioTimeUpdate = useCallback(
     (sec: number) => {
+      if (!isPlayingRef.current) return;
+      if (wsRef.current?.getMediaElement?.()?.seeking) return;
       const prev = lastSynthSecRef.current;
       playheadSecRef.current = sec;
-      if (isPlaying) {
-        if (sec > prev) {
-          lastSynthSecRef.current = sec;
-          triggerScoreAudioWindow(prev, sec);
-        }
-        setCurrentSec(sec);
+      if (sec > prev) {
+        lastSynthSecRef.current = sec;
+        triggerScoreAudioWindow(prev, sec);
       }
+      setCurrentSec(sec);
     },
-    [isPlaying, triggerScoreAudioWindow]
+    [triggerScoreAudioWindow]
   );
 
-  const handleTogglePlay = async () => {
-    if (!isPlaying && channel !== "audio_only") {
-      await ensureToneReady();
-      lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
+  const handleTogglePlay = () => {
+    const nextPlaying = !isPlayingRef.current;
+    if (!nextPlaying) {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      releaseAllScoreAudio();
+      const ws = wsRef.current;
+      if (ws) {
+        ws.pause();
+        const media = ws.getMediaElement?.();
+        if (media && !media.paused) {
+          media.pause();
+        }
+      }
+      return;
     }
-    setIsPlaying((p) => !p);
+
+    isPlayingRef.current = true;
+    lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
+    if (channel !== "audio_only") {
+      void ensureToneReady();
+    }
+    setIsPlaying(true);
   };
 
   const handleChangeChannel = useCallback(
@@ -536,17 +560,26 @@ export function App(): React.ReactElement {
 
   const handleSeekSec = useCallback(
     (sec: number) => {
-      const clamped = Math.max(0, sec);
+      const clamped = Math.max(0, Math.min(sec, Math.max(0.1, effectiveDurationSec)));
       playheadSecRef.current = clamped;
       lastSynthSecRef.current = Math.max(-0.02, clamped - 0.015);
       playedNotesRef.current.clear();
       releaseAllScoreAudio();
       setCurrentSec(clamped);
-      if (wsRef.current) {
-        wsRef.current.setTime(clamped);
+      const ws = wsRef.current;
+      if (ws) {
+        const wsDur = ws.getDuration();
+        const safeTarget =
+          typeof wsDur === "number" && Number.isFinite(wsDur) && wsDur > 0.1
+            ? Math.min(clamped, Math.max(0, wsDur - 0.05))
+            : clamped;
+        ws.setTime(safeTarget);
+        if (isPlayingRef.current && !ws.isPlaying()) {
+          ws.play().catch(() => {});
+        }
       }
     },
-    [releaseAllScoreAudio]
+    [effectiveDurationSec, releaseAllScoreAudio]
   );
 
   const handleJumpMeasure = useCallback(
@@ -1152,6 +1185,7 @@ export function App(): React.ReactElement {
         id: n.id,
         hand: n.hand,
         keep_grace: n.is_grace ? true : undefined,
+        accept_review: true,
       }));
     if (patches.length === 0) return;
     applyRequantize({ note_patches: patches }, "已采纳全部 AI 推荐校对");
@@ -1291,7 +1325,9 @@ export function App(): React.ReactElement {
         isPlaying={isPlaying}
         onTogglePlay={handleTogglePlay}
         onRewind={() => {
+          isPlayingRef.current = false;
           setIsPlaying(false);
+          wsRef.current?.pause();
           handleSeekSec(0);
         }}
         playbackRate={playbackRate}
@@ -1529,6 +1565,7 @@ export function App(): React.ReactElement {
               }}
               onAudioTimeUpdate={handleAudioTimeUpdate}
               onAudioFinish={() => {
+                isPlayingRef.current = false;
                 setIsPlaying(false);
                 playedNotesRef.current.clear();
                 releaseAllScoreAudio();
@@ -1544,6 +1581,7 @@ export function App(): React.ReactElement {
             simplicityMode={activeResult.simplicity_mode || "standard"}
             accConfidenceEstimate={activeResult.acc_confidence_estimate}
             notesMetadata={activeResult.notes_metadata}
+            selectedNoteId={selectedNote?.id ?? null}
             isRequantizing={isRequantizing}
             onChangeKey={(override_key) =>
               applyRequantize({ override_key }, `已切换调号为 ${override_key}`)
@@ -1566,9 +1604,10 @@ export function App(): React.ReactElement {
               setSelectedNote(n);
               handleJumpMeasure(n.measure);
             }}
-            onPlayMeasure={async (m) => {
+            onPlayMeasure={(m) => {
+              isPlayingRef.current = true;
               if (channel !== "audio_only") {
-                await ensureToneReady();
+                void ensureToneReady();
               }
               handleJumpMeasure(m);
               setIsPlaying(true);

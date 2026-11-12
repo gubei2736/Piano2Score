@@ -70,6 +70,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const [renderError, setRenderError] = useState<string | null>(null);
   const [cursorCoords, setCursorCoords] = useState<CursorCoords | null>(null);
   const [popoverCoords, setPopoverCoords] = useState<PopoverCoords | null>(null);
+  const [selectedNoteHighlightBox, setSelectedNoteHighlightBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   // Measure X-anchors & bounds extracted from OSMD rendered GraphicalMeasures / VexFlow Staves
   const measureGeometryRef = useRef<
@@ -337,6 +343,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     if (matchedMeta) {
                       noteElMap.set(matchedMeta.id, liveEl);
                       liveEl.dataset.noteId = matchedMeta.id;
+                      liveEl.dataset.baseColor = colorHex || "";
                       liveEl.style.cursor = "pointer";
                       liveEl.onclick = (ev) => {
                         ev.stopPropagation();
@@ -511,11 +518,30 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     }
   }, [currentMeasure, geometryVersion, zoomPct]);
 
-  // Position floating note action bar above selected note inside scaled SVG coordinate space
+  // Highlight selected SVG notehead, draw halo ring, scroll into view, and position popover
   useEffect(() => {
+    const container = osmdContainerRef.current;
+    if (container) {
+      container.querySelectorAll("[data-note-selected='true']").forEach((el) => {
+        const gEl = el as SVGGElement;
+        delete gEl.dataset.noteSelected;
+        const baseColor = gEl.dataset.baseColor || "";
+        gEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
+          if (baseColor) {
+            node.setAttribute("fill", baseColor);
+            node.setAttribute("stroke", baseColor);
+          } else {
+            node.removeAttribute("fill");
+            node.removeAttribute("stroke");
+          }
+        });
+      });
+    }
+
     const stageEl = stageRef.current;
     if (!selectedNote || !stageEl) {
       setPopoverCoords(null);
+      setSelectedNoteHighlightBox(null);
       return;
     }
     const stageRect = stageEl.getBoundingClientRect();
@@ -524,6 +550,26 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 
     const svgEl = noteElementMapRef.current.get(selectedNote.id);
     if (svgEl) {
+      svgEl.dataset.noteSelected = "true";
+      svgEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
+        node.setAttribute("fill", "#E11D48");
+        node.setAttribute("stroke", "#E11D48");
+      });
+
+      const headEl = (svgEl.querySelector(".vf-notehead") as Element | null) || svgEl;
+      const headRect = headEl.getBoundingClientRect();
+      const pad = 7;
+      if (headRect.width > 0 && headRect.height > 0) {
+        setSelectedNoteHighlightBox({
+          left: headRect.left - stageRect.left - pad,
+          top: headRect.top - stageRect.top - pad,
+          width: headRect.width + pad * 2,
+          height: headRect.height + pad * 2,
+        });
+      } else {
+        setSelectedNoteHighlightBox(null);
+      }
+
       const r = svgEl.getBoundingClientRect();
       const rawX = r.left - stageRect.left + r.width / 2;
       const rawY = r.top - stageRect.top - 52;
@@ -531,8 +577,26 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         x: Math.min(Math.max(150, rawX), Math.max(150, stageW - 150)),
         y: Math.max(8, rawY),
       });
+
+      const wrap = scrollWrapRef.current;
+      if (wrap) {
+        const wrapRect = wrap.getBoundingClientRect();
+        const targetRect = headRect.height > 0 ? headRect : r;
+        const noteTopInWrap = wrap.scrollTop + (targetRect.top - wrapRect.top);
+        const noteBottomInWrap = wrap.scrollTop + (targetRect.bottom - wrapRect.top);
+        const viewTop = wrap.scrollTop;
+        const viewBottom = viewTop + wrap.clientHeight;
+        if (noteTopInWrap < viewTop + 56 || noteBottomInWrap > viewBottom - 56) {
+          wrap.scrollTo({
+            top: Math.max(0, noteTopInWrap - wrap.clientHeight * 0.35),
+            behavior: "smooth",
+          });
+        }
+      }
       return;
     }
+
+    setSelectedNoteHighlightBox(null);
     const geo = measureGeometryRef.current.get(selectedNote.measure);
     if (geo) {
       setPopoverCoords({
@@ -735,6 +799,23 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                   删除
                 </button>
               </div>
+            )}
+
+            {/* Selected Note Halo Ring */}
+            {selectedNote && selectedNoteHighlightBox && (
+              <div
+                data-testid="selected-note-highlight"
+                style={{
+                  left: `${selectedNoteHighlightBox.left}px`,
+                  top: `${selectedNoteHighlightBox.top}px`,
+                  width: `${selectedNoteHighlightBox.width}px`,
+                  height: `${selectedNoteHighlightBox.height}px`,
+                  border: "2px solid #E11D48",
+                  backgroundColor: "rgba(225, 29, 72, 0.16)",
+                  boxShadow: "0 0 0 4px rgba(225, 29, 72, 0.18)",
+                }}
+                className="no-print absolute rounded-full pointer-events-none z-20 transition-all duration-150"
+              />
             )}
 
             {/* Live Playhead Cursor Line */}

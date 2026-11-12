@@ -649,3 +649,63 @@ def test_stage_list_and_delete_job(tmp_path: Path) -> None:
         assert r_after.status_code == 200
         assert r_after.json()["items"] == []
         assert not (tmp_path / "jobs" / "job_stage1").exists()
+
+
+def test_requantize_single_note_accept_review(tmp_path: Path) -> None:
+    """Single-note accept_review patch clears needs_review without overriding pitch/deletion."""
+    from fastapi.testclient import TestClient
+
+    from backend.job_store import JobStore
+    from backend.pipeline.runner import requantize_from_state
+    from backend.server import create_app
+
+    token = "accept_review_test_token"
+    store = JobStore(tmp_path)
+    beats = [i * 0.5 for i in range(9)]
+    state = {
+        "job_id": "job_accept1",
+        "status": "completed",
+        "title": "Accept Review Test",
+        "audio_filename": "accept_test.wav",
+        "audio_path": str(tmp_path / "accept_test.wav"),
+        "wav_path": str(tmp_path / "decoded.wav"),
+        "duration_sec": 4.0,
+        "quantize_grid": "1/16",
+        "simplicity_mode": "standard",
+        "enable_pedal_clean": True,
+        "raw_notes": [
+            {"id": "amb1", "midi": 60, "t_on": 0.5, "t_off": 1.0, "velocity": 82, "p_conf": 0.62},
+            {"id": "amb2", "midi": 62, "t_on": 1.0, "t_off": 1.5, "velocity": 82, "p_conf": 0.62},
+        ],
+        "pedal_intervals": [],
+        "beats": beats,
+        "downbeats": [0.0, 2.0, 4.0],
+        "detected_key": "C Major",
+        "key_is_heuristic": True,
+        "detected_time_signature": "4/4",
+        "time_signature_is_heuristic": False,
+        "active_key": "C Major",
+        "active_time_signature": "4/4",
+        "patches_by_id": {},
+        "latest_result": {},
+    }
+    state, init_res = requantize_from_state(state)
+    review_before = [n for n in init_res["notes_metadata"] if n["needs_review"]]
+    assert len(review_before) == 2
+    target_note = review_before[0]
+    store.save_state_to_disk("job_accept1", state)
+
+    app = create_app(data_dir=tmp_path, auth_token=token)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/jobs/job_accept1/requantize",
+            headers={"X-P2S-Token": token},
+            json={"note_patches": [{"id": target_note["id"], "accept_review": True}]},
+        )
+        assert resp.status_code == 200
+        updated = resp.json()
+        by_id = {n["id"]: n for n in updated["notes_metadata"]}
+        assert by_id[target_note["id"]]["needs_review"] is False
+        assert by_id[target_note["id"]]["deleted"] is False
+        remaining_review = [n for n in updated["notes_metadata"] if n["needs_review"]]
+        assert len(remaining_review) == 1

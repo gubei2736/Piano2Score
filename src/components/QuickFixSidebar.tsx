@@ -10,6 +10,7 @@ interface QuickFixSidebarProps {
   simplicityMode: SimplicityMode;
   accConfidenceEstimate: number;
   notesMetadata: NoteMetadata[];
+  selectedNoteId?: string | null;
   isRequantizing: boolean;
   onChangeKey: (newKey: string) => void;
   onChangeTimeSignature: (newTs: string) => void;
@@ -52,6 +53,7 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   simplicityMode,
   accConfidenceEstimate,
   notesMetadata,
+  selectedNoteId,
   isRequantizing,
   onChangeKey,
   onChangeTimeSignature,
@@ -225,14 +227,18 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                 ? "左右手交界区"
                 : "低置信度音符";
 
+              const isSelected = selectedNoteId === note.id;
+
               return (
                 <div
                   key={note.id}
+                  data-review-note-id={note.id}
                   onClick={() => onFocusNote(note)}
                   className="rounded-xl p-3 border cursor-pointer transition hover:shadow-sm space-y-2"
                   style={{
                     backgroundColor: "var(--bg-paper)",
-                    borderColor: "var(--border-subtle)",
+                    borderColor: isSelected ? "#E11D48" : "var(--border-subtle)",
+                    boxShadow: isSelected ? "0 0 0 2px rgba(225, 29, 72, 0.2)" : undefined,
                   }}
                 >
                   <div className="flex items-center justify-between text-[11px]">
@@ -269,9 +275,26 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                   )}
 
                   {isGrace ? (
-                    <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div className="grid grid-cols-3 gap-1.5 pt-1">
                       <button
                         type="button"
+                        data-testid={`accept-review-${note.id}`}
+                        disabled={isRequantizing}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onApplyPatch(
+                            { id: note.id, keep_grace: true, accept_review: true },
+                            `已采用 ${note.pitch} 倚音建议`
+                          );
+                        }}
+                        className="h-7 rounded-lg text-[11px] font-medium text-white disabled:opacity-40"
+                        style={{ backgroundColor: "var(--accent-primary)" }}
+                      >
+                        采用
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRequantizing}
                         onClick={(e) => {
                           e.stopPropagation();
                           onApplyPatch(
@@ -279,13 +302,17 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                             `已保留 ${note.pitch} 倚音`
                           );
                         }}
-                        className="h-7 rounded-lg text-[11px] font-medium text-white"
-                        style={{ backgroundColor: "var(--accent-primary)" }}
+                        className="h-7 rounded-lg text-[11px] font-medium border disabled:opacity-40"
+                        style={{
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--ink-primary)",
+                        }}
                       >
                         保留倚音
                       </button>
                       <button
                         type="button"
+                        disabled={isRequantizing}
                         onClick={(e) => {
                           e.stopPropagation();
                           onApplyPatch(
@@ -293,7 +320,7 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                             `已删除 ${note.pitch} 倚音`
                           );
                         }}
-                        className="h-7 rounded-lg text-[11px] font-medium border"
+                        className="h-7 rounded-lg text-[11px] font-medium border disabled:opacity-40"
                         style={{
                           borderColor: "var(--border-subtle)",
                           color: "var(--ink-primary)",
@@ -303,9 +330,26 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div className="grid grid-cols-3 gap-1.5 pt-1">
                       <button
                         type="button"
+                        data-testid={`accept-review-${note.id}`}
+                        disabled={isRequantizing}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onApplyPatch(
+                            { id: note.id, hand: note.hand, accept_review: true },
+                            `已采用 ${note.pitch} (${note.hand === "left" ? "左手" : "右手"})`
+                          );
+                        }}
+                        className="h-7 rounded-lg text-[11px] font-medium text-white disabled:opacity-40"
+                        style={{ backgroundColor: "var(--accent-primary)" }}
+                      >
+                        采用
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRequantizing}
                         onClick={(e) => {
                           e.stopPropagation();
                           onApplyPatch(
@@ -313,21 +357,23 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                             `已将 ${note.pitch} 归入右手`
                           );
                         }}
-                        className="h-7 rounded-lg text-[11px] font-medium"
+                        className="h-7 rounded-lg text-[11px] font-medium disabled:opacity-40"
                         style={{
                           backgroundColor:
                             note.hand === "right"
-                              ? "var(--accent-primary)"
+                              ? "rgba(44, 94, 79, 0.14)"
                               : "transparent",
-                          color:
-                            note.hand === "right" ? "#ffffff" : "var(--ink-primary)",
-                          border: "1px solid var(--border-subtle)",
+                          color: "var(--ink-primary)",
+                          border: `1px solid ${
+                            note.hand === "right" ? "var(--accent-primary)" : "var(--border-subtle)"
+                          }`,
                         }}
                       >
                         归右手
                       </button>
                       <button
                         type="button"
+                        disabled={isRequantizing}
                         onClick={(e) => {
                           e.stopPropagation();
                           onApplyPatch(
@@ -335,7 +381,7 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                             `已将 ${note.pitch} 移入左手`
                           );
                         }}
-                        className="h-7 rounded-lg text-[11px] font-medium"
+                        className="h-7 rounded-lg text-[11px] font-medium disabled:opacity-40"
                         style={{
                           backgroundColor:
                             note.hand === "left" ? "var(--accent-lh)" : "transparent",
