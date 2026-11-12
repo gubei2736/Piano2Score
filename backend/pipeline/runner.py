@@ -94,6 +94,7 @@ def run_full_pipeline(
         raw_notes=raw_notes,
         duration_sec=duration_sec,
         device=device,
+        pedal_intervals=pedal_intervals,
     )
     beats = s2["beats"]
     downbeats = s2["downbeats"]

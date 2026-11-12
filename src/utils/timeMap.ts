@@ -1,4 +1,4 @@
-import type { TimeMapPoint } from "../types/api";
+import type { NoteMetadata, PedalInterval, TimeMapPoint } from "../types/api";
 
 const EPSILON = 1e-9;
 
@@ -158,4 +158,81 @@ export function getMeasureSecRange(
     endSec = startSec + 1.0;
   }
   return { startSec, endSec };
+}
+
+/**
+ * Compute per-note playback duration in real audio seconds taking sustain pedal intervals
+ * (`pedal_intervals`) and same-pitch re-strike damping into account.
+ */
+export function computeSustainedAudioDurations(
+  notes: NoteMetadata[],
+  pedalIntervals: PedalInterval[],
+  averageBpm: number
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (notes.length === 0) return result;
+
+  const secPerQl = 60.0 / Math.max(20, averageBpm || 80);
+
+  // Merge strictly overlapping or near-adjacent (<= 15 ms gap) pedal spans.
+  const sortedPedals = pedalIntervals
+    .filter((p) => Number.isFinite(p.start_sec) && Number.isFinite(p.end_sec) && p.end_sec > p.start_sec)
+    .map((p) => ({ start: p.start_sec, end: p.end_sec }))
+    .sort((a, b) => a.start - b.start);
+
+  const mergedPedals: Array<{ start: number; end: number }> = [];
+  for (const p of sortedPedals) {
+    const last = mergedPedals[mergedPedals.length - 1];
+    if (last && p.start <= last.end + 0.015) {
+      last.end = Math.max(last.end, p.end);
+    } else {
+      mergedPedals.push({ start: p.start, end: p.end });
+    }
+  }
+
+  // Group non-deleted note onsets by MIDI pitch so a re-strike damps prior sustain of the same key.
+  const onsetsByMidi = new Map<number, number[]>();
+  for (const n of notes) {
+    if (n.deleted) continue;
+    let list = onsetsByMidi.get(n.midi);
+    if (!list) {
+      list = [];
+      onsetsByMidi.set(n.midi, list);
+    }
+    list.push(n.onset_sec);
+  }
+  for (const list of onsetsByMidi.values()) {
+    list.sort((a, b) => a - b);
+  }
+
+  for (const n of notes) {
+    if (n.deleted) continue;
+    const fingerHoldSec = Math.max(0.10, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
+    let releaseSec = n.onset_sec + fingerHoldSec;
+
+    // If the damper pedal is pressed anytime during finger hold (including slight anticipatory catch),
+    // the note rings until pedal lift.
+    for (const ped of mergedPedals) {
+      if (ped.start > releaseSec + 0.03) break;
+      if (ped.end >= n.onset_sec - 0.02) {
+        releaseSec = Math.max(releaseSec, ped.end);
+      }
+    }
+
+    // Clamp cleanly before the next attack on the exact same piano key.
+    const sameKeyOnsets = onsetsByMidi.get(n.midi);
+    if (sameKeyOnsets && sameKeyOnsets.length > 1) {
+      for (const nextOnset of sameKeyOnsets) {
+        if (nextOnset > n.onset_sec + 0.03) {
+          releaseSec = Math.min(releaseSec, Math.max(n.onset_sec + 0.08, nextOnset - 0.015));
+          break;
+        }
+      }
+    }
+
+    const durSec = Math.max(0.10, Math.min(6.5, releaseSec - n.onset_sec));
+    result.set(n.id, durSec);
+  }
+
+  return result;
 }

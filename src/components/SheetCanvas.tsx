@@ -88,6 +88,17 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const onSelectNoteRef = useRef(onSelectNote);
   onSelectNoteRef.current = onSelectNote;
 
+  useEffect(() => {
+    if (!selectedNote) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onSelectNoteRef.current(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [selectedNote]);
+
   const barQl = useMemo(() => {
     const parts = detectedTimeSignature.split("/");
     const num = Number(parts[0]) || 4;
@@ -620,7 +631,6 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       {/* Score Paper Container */}
       <div
         ref={sheetRef}
-        onClick={(e) => e.stopPropagation()}
         style={{
           width: baseSvgSize ? `${Math.max(520, Math.round(baseSvgSize.width * scale + 64))}px` : undefined,
           maxWidth: baseSvgSize ? "none" : "960px",
@@ -661,6 +671,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             {/* Floating Note Action Bar */}
             {selectedNote && popoverCoords && (
               <div
+                data-note-popover="true"
                 onClick={(e) => e.stopPropagation()}
                 style={{
                   left: `${popoverCoords.x}px`,

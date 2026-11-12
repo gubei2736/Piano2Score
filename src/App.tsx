@@ -27,7 +27,7 @@ import type {
   RequantizeResponse,
   SimplicityMode,
 } from "./types/api";
-import { getMeasureSecRange, secToMeasureBeat } from "./utils/timeMap";
+import { computeSustainedAudioDurations, getMeasureSecRange, secToMeasureBeat } from "./utils/timeMap";
 
 type ViewStage = "import" | "transcribing" | "workbench";
 
@@ -302,6 +302,15 @@ export function App(): React.ReactElement {
     fallbackSynthRef.current?.releaseAll?.();
   }, []);
 
+  const sustainedAudioDurationMap = useMemo(() => {
+    if (!activeResult) return new Map<string, number>();
+    return computeSustainedAudioDurations(
+      activeResult.notes_metadata,
+      activeResult.pedal_intervals || [],
+      activeResult.average_bpm || 80
+    );
+  }, [activeResult]);
+
   const ensureSamplerInstance = useCallback((): Promise<Tone.Sampler> => {
     if (samplerRef.current && samplerLoadedRef.current) {
       return Promise.resolve(samplerRef.current);
@@ -322,7 +331,7 @@ export function App(): React.ReactElement {
       const sampler = new Tone.Sampler({
         urls: PIANO_SAMPLE_URLS,
         baseUrl: "./piano/",
-        release: 1.2,
+        release: 0.35,
         attack: 0,
         onload: () => done(sampler),
         onerror: (err) => {
@@ -379,7 +388,7 @@ export function App(): React.ReactElement {
           maxPolyphony: 48,
           options: {
             oscillator: { type: "triangle" },
-            envelope: { attack: 0.008, decay: 0.3, sustain: 0.2, release: 0.8 },
+            envelope: { attack: 0.008, decay: 0.3, sustain: 0.2, release: 0.35 },
           },
         }).toDestination();
         fallbackSynth.volume.value = -8;
@@ -393,7 +402,10 @@ export function App(): React.ReactElement {
         if (n.deleted || playedNotesRef.current.has(n.id)) continue;
         if (n.onset_sec >= prevSec - 0.002 && n.onset_sec <= nextSec) {
           playedNotesRef.current.add(n.id);
-          const durSec = Math.max(0.12, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
+          const sustainedAudioSec = sustainedAudioDurationMap.get(n.id);
+          const durSec = sustainedAudioSec !== undefined
+            ? Math.max(0.10, sustainedAudioSec / playbackRate)
+            : Math.max(0.10, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
           const velocity = n.is_grace ? 0.55 : 0.85;
           try {
             if (samplerReady && samplerRef.current) {
@@ -409,7 +421,7 @@ export function App(): React.ReactElement {
         }
       }
     },
-    [activeResult, channel, playbackRate, ensureSamplerInstance]
+    [activeResult, channel, playbackRate, ensureSamplerInstance, sustainedAudioDurationMap]
   );
 
   // Unified 60fps playback loop: polls WaveSurfer for real audio OR advances clock in demo mode

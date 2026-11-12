@@ -22,6 +22,8 @@ from backend.pipeline.step0_audio_decode import (
     validate_audio_path,
 )
 from backend.pipeline.step2_beat_track import (
+    _estimate_subdivision_ratio,
+    _regularize_half_tempo_beats,
     build_time_map,
     build_time_map_functions,
     delta_q_for_meter,
@@ -86,6 +88,111 @@ def test_step2_compound_meter_and_piecewise_timemap() -> None:
         t_back = ql_to_sec(q)
         assert abs(t_back - t) < 1e-6
     assert abs(local_t_beat(0.5) - (1.33 - 0.42)) < 1e-6
+
+
+def test_step2_multimeter_and_half_tempo_regularization() -> None:
+    import numpy as np
+
+    # 1. 9/8 compound triple bar
+    beats_98 = [i * 0.75 for i in range(12)]
+    onsets_98 = [b + s * 0.25 for b in beats_98[:-1] for s in range(3)]
+    db_98 = np.array([0.92, 0.15, 0.55] * 4, dtype=np.float64)
+    ts_98, _ = estimate_time_signature(
+        beats_98,
+        [0.0, 2.25, 4.5, 6.75],
+        onsets_98,
+        downbeat_probs_at_beats=db_98,
+    )
+    assert ts_98 == "9/8"
+
+    # 2. 6/8 where Beat This binary minimal thresholding hits >0.5 on every beat
+    beats_68 = [i * 0.72 for i in range(12)]
+    onsets_68 = [b + s * 0.24 for b in beats_68[:-1] for s in range(3)]
+    db_68 = np.array([0.96, 0.62, 0.89, 0.61] * 3, dtype=np.float64)
+    notes_68 = [
+        {"midi": 43 if k % 2 == 0 else 64, "t_on": b, "velocity": 96 if k % 2 == 0 else 72}
+        for k, b in enumerate(beats_68)
+    ]
+    ts_68, _ = estimate_time_signature(
+        beats_68,
+        beats_68,  # noisy binary peaks on every beat
+        onsets_68,
+        downbeat_probs_at_beats=db_68,
+        raw_notes=notes_68,
+    )
+    assert ts_68 == "6/8"
+
+    # 3. 4/4 with dotted-8th + 16th subdivisions (0.75) must stay 4/4, not 12/8
+    beats_44 = [i * 0.60 for i in range(16)]
+    onsets_44 = []
+    for b in beats_44[:-1]:
+        onsets_44.extend([b, b + 0.45])
+    db_44 = np.array([0.98, 0.05, 0.08, 0.03] * 4, dtype=np.float64)
+    assert _estimate_subdivision_ratio(beats_44, onsets_44) < 0.5
+    ts_44, _ = estimate_time_signature(
+        beats_44,
+        [0.0, 2.4, 4.8, 7.2],
+        onsets_44,
+        downbeat_probs_at_beats=db_44,
+    )
+    assert ts_44 == "4/4"
+
+    # 4. 2/4 march with secondary beat hierarchy stays 2/4 via symbolic + purity contrast
+    beats_24 = [i * 0.52 for i in range(12)]
+    notes_24 = [
+        {"midi": 45 if k % 2 == 0 else 60, "t_on": b, "velocity": 100 if k % 2 == 0 else 72}
+        for k, b in enumerate(beats_24)
+    ]
+    db_24 = np.array([0.91, 0.35, 0.55, 0.38] * 3, dtype=np.float64)
+    ts_24, _ = estimate_time_signature(
+        beats_24,
+        [0.0, 2.08, 4.16],
+        [n["t_on"] for n in notes_24],
+        downbeat_probs_at_beats=db_24,
+        raw_notes=notes_24,
+    )
+    assert ts_24 == "2/4"
+
+    # 5. Fast 3/4 waltz locked onto half-tempo (0.90 s instead of 0.45 s): recover midpoints & 3/4
+    half_beats = [i * 0.90 for i in range(8)]  # 0.0, 0.9, ..., 6.3
+    true_beats = [i * 0.45 for i in range(15)]
+    waltz_notes = []
+    for k, b in enumerate(true_beats):
+        waltz_notes.append({"midi": 48 if k % 3 == 0 else 64, "t_on": b, "velocity": 102 if k % 3 == 0 else 70})
+    fps = 50.0
+    b_probs = np.zeros(int(7.0 * fps), dtype=np.float64)
+    for b in half_beats:
+        b_probs[int(round(b * fps))] = 0.99
+    for b in true_beats[1::2]:
+        b_probs[int(round(b * fps))] = 0.24
+
+    reg_beats, halved = _regularize_half_tempo_beats(
+        half_beats, [n["t_on"] for n in waltz_notes], b_probs, fps=fps
+    )
+    assert halved is True
+    assert len(reg_beats) == 15
+    # Even if Beat This neural downbeats align to k%4 due to half-tempo error, symbolic cues select 3/4
+    db_wrong_4 = np.array([0.95 if i % 4 == 0 else 0.1 for i in range(len(reg_beats))], dtype=np.float64)
+    ts_34, _ = estimate_time_signature(
+        reg_beats,
+        [reg_beats[0], reg_beats[4], reg_beats[8]],
+        [n["t_on"] for n in waltz_notes],
+        downbeat_probs_at_beats=db_wrong_4,
+        raw_notes=waltz_notes,
+        halved_beats=halved,
+    )
+    assert ts_34 == "3/4"
+
+    # 6. Slow 3/4 with zero mid-beat probability peaks must NOT be halved
+    slow_beats = [i * 0.80 for i in range(9)]
+    b_probs_slow = np.zeros(int(8.0 * fps), dtype=np.float64)
+    for b in slow_beats:
+        b_probs_slow[int(round(b * fps))] = 0.97
+    reg_slow, halved_slow = _regularize_half_tempo_beats(
+        slow_beats, slow_beats, b_probs_slow, fps=fps
+    )
+    assert halved_slow is False
+    assert len(reg_slow) == 9
 
 
 def test_step3_wide_leap_grace_and_overlap_trim() -> None:
