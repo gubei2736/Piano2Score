@@ -183,7 +183,7 @@ export function computeSustainedAudioDurations(
   const mergedPedals: Array<{ start: number; end: number }> = [];
   for (const p of sortedPedals) {
     const last = mergedPedals[mergedPedals.length - 1];
-    if (last && p.start <= last.end + 0.015) {
+    if (last && p.start <= last.end + 0.03) {
       last.end = Math.max(last.end, p.end);
     } else {
       mergedPedals.push({ start: p.start, end: p.end });
@@ -207,15 +207,15 @@ export function computeSustainedAudioDurations(
 
   for (const n of notes) {
     if (n.deleted) continue;
-    const fingerHoldSec = Math.max(0.10, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
+    const fingerHoldSec = Math.max(0.12, Math.min(3.2, (n.duration_ql || 0.5) * secPerQl));
     let releaseSec = n.onset_sec + fingerHoldSec;
 
-    // If the damper pedal is pressed anytime during finger hold (including slight anticipatory catch),
-    // the note rings until pedal lift.
+    // If the damper pedal is pressed anytime during finger hold (including slight anticipatory/syncopated catch),
+    // sustain smoothly through the pedal span with a brief felt-damper release tail.
     for (const ped of mergedPedals) {
-      if (ped.start > releaseSec + 0.03) break;
-      if (ped.end >= n.onset_sec - 0.02) {
-        releaseSec = Math.max(releaseSec, ped.end);
+      if (ped.start > releaseSec + 0.045) break;
+      if (ped.end >= n.onset_sec - 0.03) {
+        releaseSec = Math.max(releaseSec, ped.end + 0.045);
       }
     }
 
@@ -224,13 +224,13 @@ export function computeSustainedAudioDurations(
     if (sameKeyOnsets && sameKeyOnsets.length > 1) {
       for (const nextOnset of sameKeyOnsets) {
         if (nextOnset > n.onset_sec + 0.03) {
-          releaseSec = Math.min(releaseSec, Math.max(n.onset_sec + 0.08, nextOnset - 0.015));
+          releaseSec = Math.min(releaseSec, Math.max(n.onset_sec + 0.09, nextOnset - 0.02));
           break;
         }
       }
     }
 
-    const durSec = Math.max(0.10, Math.min(6.5, releaseSec - n.onset_sec));
+    const durSec = Math.max(0.12, Math.min(8.0, releaseSec - n.onset_sec));
     result.set(n.id, durSec);
   }
 

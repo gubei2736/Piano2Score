@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from backend.pipeline.step0_audio_decode import decode_audio_to_wav
-from backend.pipeline.step1_transcribe import transcribe_audio
+from backend.pipeline.step1_transcribe import refine_pedal_intervals, transcribe_audio
 from backend.pipeline.step2_beat_track import (
     build_time_map,
     build_time_map_functions,
@@ -269,11 +269,16 @@ def requantize_from_state(
     )
     split_notes = split_hands(cleaned_notes)
     patched_notes = _apply_patches_to_notes(split_notes, patches_by_id)
+    refined_pedals = refine_pedal_intervals(
+        next_state.get("pedal_intervals") or [],
+        notes=patched_notes,
+        duration_sec=next_state.get("duration_sec"),
+    )
 
     title = next_state.get("title", "Piano2Score")
     musicxml, resolved_key, notes_metadata, enriched_pedals = build_musicxml_and_metadata(
         notes=patched_notes,
-        pedal_intervals=next_state["pedal_intervals"],
+        pedal_intervals=refined_pedals,
         sec_to_ql_fn=sec_to_ql,
         time_signature=active_ts,
         average_bpm=average_bpm,

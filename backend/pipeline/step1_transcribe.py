@@ -95,17 +95,99 @@ def _load_mono_audio(wav_path: Path, target_fs: int) -> tuple[np.ndarray, float]
     return audio_2d, duration_sec
 
 
-def _merge_pedal_intervals(intervals: list[dict[str, float]], merge_gap: float = 0.04) -> list[dict[str, float]]:
-    if not intervals:
+def refine_pedal_intervals(
+    intervals: list[dict[str, float]],
+    notes: Optional[list[dict[str, Any]]] = None,
+    duration_sec: Optional[float] = None,
+    base_merge_gap: float = 0.055,
+    dropout_merge_gap: float = 0.16,
+    min_pedal_sec: float = 0.12,
+) -> list[dict[str, float]]:
+    """Stabilize sustain pedal intervals: stitch frame dropouts, preserve re-pedals on new attacks, and prune silent blips."""
+    cleaned: list[dict[str, float]] = []
+    max_dur = float(duration_sec) if duration_sec and duration_sec > 0 else None
+    for item in intervals or []:
+        s = max(0.0, float(item.get("start_sec", 0.0)))
+        e = float(item.get("end_sec", 0.0))
+        if max_dur is not None:
+            e = min(max_dur, e)
+        if e - s >= 0.04:
+            cleaned.append({"start_sec": s, "end_sec": e})
+
+    if not cleaned:
         return []
-    ordered = sorted(intervals, key=lambda x: (x["start_sec"], x["end_sec"]))
+
+    ordered = sorted(cleaned, key=lambda x: (x["start_sec"], x["end_sec"]))
+
+    active_notes = [n for n in (notes or []) if not n.get("deleted", False)]
+    note_onsets = sorted(float(n["t_on"]) for n in active_notes if "t_on" in n)
+    note_spans = [
+        (float(n["t_on"]), max(float(n["t_on"]) + 0.05, float(n.get("t_off", n["t_on"]))))
+        for n in active_notes
+        if "t_on" in n
+    ]
+
+    def _has_onset_in(lo: float, hi: float) -> bool:
+        if not note_onsets:
+            return False
+        import bisect
+
+        idx = bisect.bisect_left(note_onsets, lo)
+        return idx < len(note_onsets) and note_onsets[idx] <= hi
+
     merged: list[dict[str, float]] = [dict(ordered[0])]
     for item in ordered[1:]:
-        if item["start_sec"] <= merged[-1]["end_sec"] + merge_gap:
-            merged[-1]["end_sec"] = max(merged[-1]["end_sec"], item["end_sec"])
+        cur = merged[-1]
+        gap = item["start_sec"] - cur["end_sec"]
+        if gap <= base_merge_gap:
+            cur["end_sec"] = max(cur["end_sec"], item["end_sec"])
+        elif gap <= dropout_merge_gap and active_notes and not _has_onset_in(cur["end_sec"] - 0.05, item["start_sec"] + 0.05):
+            # Model dropped out briefly while notes kept ringing without a fresh chord/bass re-strike
+            cur["end_sec"] = max(cur["end_sec"], item["end_sec"])
         else:
             merged.append(dict(item))
-    return merged
+
+    if not active_notes:
+        return [
+            {"start_sec": round(p["start_sec"], 4), "end_sec": round(p["end_sec"], 4)}
+            for p in merged
+            if p["end_sec"] - p["start_sec"] >= min_pedal_sec
+        ]
+
+    refined: list[dict[str, float]] = []
+    for ped in merged:
+        s = ped["start_sec"]
+        e = ped["end_sec"]
+        dur = e - s
+
+        # Collect notes starting inside or sustaining into this pedal window
+        inside_spans = [
+            (ton, toff)
+            for ton, toff in note_spans
+            if (s - 0.05 <= ton <= e) or (ton <= s <= toff + 0.06)
+        ]
+        if not inside_spans:
+            continue
+
+        onsets_inside = sum(1 for ton, _ in inside_spans if s - 0.03 <= ton <= e)
+        if dur < min_pedal_sec and onsets_inside < 2:
+            continue
+
+        # Clamp runaway trailing pedal tail after the last sounding note stops decaying
+        last_on = max(ton for ton, _ in inside_spans)
+        last_off = max(toff for _, toff in inside_spans)
+        max_plausible_end = max(last_off + 0.85, last_on + 2.8)
+        e = min(e, max_plausible_end)
+        if e - s < min_pedal_sec and onsets_inside < 2:
+            continue
+
+        refined.append({"start_sec": round(s, 4), "end_sec": round(e, 4)})
+
+    return refined
+
+
+def _merge_pedal_intervals(intervals: list[dict[str, float]], merge_gap: float = 0.04) -> list[dict[str, float]]:
+    return refine_pedal_intervals(intervals, notes=None, base_merge_gap=merge_gap, min_pedal_sec=0.05)
 
 
 def transcribe_audio(
@@ -159,7 +241,11 @@ def transcribe_audio(
             )
 
     raw_notes.sort(key=lambda n: (n["t_on"], n["midi"]))
-    pedal_intervals = _merge_pedal_intervals(raw_pedals)
+    pedal_intervals = refine_pedal_intervals(
+        raw_pedals,
+        notes=raw_notes,
+        duration_sec=duration_sec,
+    )
 
     return {
         "notes": raw_notes,

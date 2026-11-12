@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld("piano2score", {
     ipcRenderer.invoke("p2s:export-pdf", defaultFilename),
   setTheme: (isDark: boolean): Promise<void> =>
     ipcRenderer.invoke("p2s:set-theme", isDark),
+  writeClipboardText: (text: string): Promise<boolean> =>
+    ipcRenderer.invoke("p2s:write-clipboard", text),
 
   saveTextFile: (
     defaultFilename: string,

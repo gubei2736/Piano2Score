@@ -86,6 +86,7 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   const [draftBpmText, setDraftBpmText] = useState<string>(String(roundedAvgBpm));
   const [showAgentApi, setShowAgentApi] = useState<boolean>(false);
   const [copiedAgent, setCopiedAgent] = useState<boolean>(false);
+  const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
 
   useEffect(() => {
     const synced = Math.max(30, Math.min(240, Math.round(averageBpm || 80)));
@@ -109,9 +110,9 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
     }
   };
 
-  const handleCopyAgentConfig = async () => {
-    if (!agentInfoSummary) return;
-    const payload = JSON.stringify(
+  const buildAgentConfigJson = () => {
+    if (!agentInfoSummary) return "";
+    return JSON.stringify(
       {
         baseUrl: agentInfoSummary.baseUrl,
         token: agentInfoSummary.token,
@@ -127,12 +128,68 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
       null,
       2
     );
+  };
+
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
     try {
-      await navigator.clipboard.writeText(payload);
+      if (window.piano2score?.writeClipboardText) {
+        await window.piano2score.writeClipboardText(text);
+        return true;
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for restricted clipboard contexts
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "true");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopyAgentConfig = async () => {
+    const payload = buildAgentConfigJson();
+    if (!payload) return;
+    if (await copyTextToClipboard(payload)) {
       setCopiedAgent(true);
       window.setTimeout(() => setCopiedAgent(false), 1800);
-    } catch {
-      // ignore clipboard errors in headless environments
+    }
+  };
+
+  const handleCopyAgentPrompt = async () => {
+    const configJson = buildAgentConfigJson();
+    if (!configJson || !agentInfoSummary) return;
+    const promptText = `请接管以下 Piano2Score 本地乐谱校对任务。所有 /api/v1/ 请求均需携带请求头 X-P2S-Token: ${agentInfoSummary.token}。
+
+请严格按以下高效流程执行：
+1. 获取待确认列表：
+   - 仅调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=0；仅当少量疑难音确实需要结合相邻声部上下文判断时，再单次拉取 ?context_measures=1 并本地复用。
+   - 禁止下载 /result 整份 MusicXML；抽查音符统一调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/notes?ids=...。
+2. 声学复核（按需抽检模糊音高/幽灵误检）：
+   - 调用 /audio/slice 时使用窄窗口 start_sec = max(0, onset_sec - 0.15), end_sec = onset_sec + 0.25（约 0.4s）做频谱核验即可；纯确认或左右手判断结合音高与周边音符直接决策。
+3. 一次性批量提交：
+   - 全部判断完成后只调用 1 次 POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false：
+     - expected_revision 填当前 revision，include_result 填 false
+     - decisions 每项为 {"id": "...", "action": "..."}（action 仅限 accept | delete | set_hand | transpose | keep_grace）
+     - 禁止分多批试探提交，禁止提交空 decisions。
+
+连接配置：
+${configJson}`;
+    if (await copyTextToClipboard(promptText)) {
+      setCopiedPrompt(true);
+      window.setTimeout(() => setCopiedPrompt(false), 1800);
     }
   };
 
@@ -406,15 +463,26 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
                 Agent 控制接口 (SSE 实时同步)
               </span>
               {agentInfoSummary && !agentInfoSummary.isDemo && (
-                <button
-                  type="button"
-                  onClick={handleCopyAgentConfig}
-                  className="inline-flex items-center gap-1 hover:underline"
-                  style={{ color: "var(--accent-primary)" }}
-                >
-                  <Copy className="w-3 h-3" />
-                  {copiedAgent ? "已复制" : "复制配置"}
-                </button>
+                <div className="flex flex-col items-end gap-1">
+                  <button
+                    type="button"
+                    onClick={handleCopyAgentConfig}
+                    className="inline-flex items-center gap-1 hover:underline"
+                    style={{ color: "var(--accent-primary)" }}
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedAgent ? "已复制配置" : "复制配置"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyAgentPrompt}
+                    className="inline-flex items-center gap-1 hover:underline"
+                    style={{ color: "var(--accent-primary)" }}
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedPrompt ? "已复制提示词" : "复制提示词"}
+                  </button>
+                </div>
               )}
             </div>
             {!agentInfoSummary || agentInfoSummary.isDemo ? (

@@ -26,6 +26,7 @@ interface SheetCanvasProps {
   toastMessage: string | null;
   isDark: boolean;
   forceLightPaper: boolean;
+  isVisible?: boolean;
   onTogglePaperTheme: () => void;
 }
 
@@ -59,6 +60,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   toastMessage,
   isDark,
   forceLightPaper,
+  isVisible = true,
   onTogglePaperTheme,
 }) => {
   const osmdContainerRef = useRef<HTMLDivElement | null>(null);
@@ -514,6 +516,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 
   // Scroll measure into view when currentMeasure advances across systems or user jumps
   useEffect(() => {
+    if (!isVisible) return;
     const wrap = scrollWrapRef.current;
     const stageEl = stageRef.current;
     const geo = measureGeometryRef.current.get(currentMeasure);
@@ -530,7 +533,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     if (cursorTopInWrap < viewTop + 48 || cursorBottomInWrap > viewBottom - 48) {
       wrap.scrollTo({ top: Math.max(0, cursorTopInWrap - 96), behavior: "smooth" });
     }
-  }, [currentMeasure, geometryVersion, zoomPct]);
+  }, [currentMeasure, geometryVersion, zoomPct, isVisible]);
 
   // Highlight selected SVG notehead, draw halo ring, scroll into view, and position popover
   useEffect(() => {
@@ -595,7 +598,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       });
 
       const wrap = scrollWrapRef.current;
-      if (wrap) {
+      if (wrap && isVisible) {
         const wrapRect = wrap.getBoundingClientRect();
         const targetRect = headRect.height > 0 ? headRect : r;
         const noteTopInWrap = wrap.scrollTop + (targetRect.top - wrapRect.top);
@@ -625,7 +628,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     } else {
       setPopoverCoords({ x: 320, y: 80 });
     }
-  }, [selectedNote, geometryVersion, zoomPct, baseSvgSize]);
+  }, [selectedNote, geometryVersion, zoomPct, baseSvgSize, isVisible]);
 
   const scale = zoomPct / 100;
 

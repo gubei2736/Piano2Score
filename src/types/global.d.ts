@@ -15,6 +15,7 @@ export interface Piano2ScoreBridge {
   selectAudioFile: () => Promise<string | null>;
   getPathForFile?: (file: File) => string;
   setTheme?: (isDark: boolean) => Promise<void>;
+  writeClipboardText?: (text: string) => Promise<boolean>;
   exportPdf: (defaultFilename?: string) => Promise<SaveFileResult>;
   saveTextFile: (
     defaultFilename: string,

@@ -1209,3 +1209,33 @@ def test_score_tempo_override_and_midi_scaling(tmp_path: Path) -> None:
         )
         assert r3.status_code == 200
         assert r3.json()["average_bpm"] == 120.0
+
+
+def test_refine_pedal_intervals_stitching_and_pruning() -> None:
+    from backend.pipeline.step1_transcribe import refine_pedal_intervals
+
+    notes = [
+        {"id": "n1", "midi": 48, "t_on": 0.10, "t_off": 0.90},
+        {"id": "n2", "midi": 55, "t_on": 2.00, "t_off": 2.80},
+        # Silence between 3.5s and 9.0s -> phantom pedal should be discarded
+        {"id": "n3", "midi": 60, "t_on": 9.20, "t_off": 9.80},
+    ]
+    raw_pedals = [
+        # Model dropout gap (0.95..1.05 = 100ms) with NO note onset inside -> should stitch into [0.08, 1.90]
+        {"start_sec": 0.08, "end_sec": 0.95},
+        {"start_sec": 1.05, "end_sec": 1.90},
+        # Real harmonic re-pedal gap (1.90..2.00 = 100ms) WITH n2 onset at 2.00s -> must keep split
+        {"start_sec": 2.00, "end_sec": 2.95},
+        # Silent phantom blip & micro noise
+        {"start_sec": 4.50, "end_sec": 5.20},
+        {"start_sec": 6.00, "end_sec": 6.07},
+        # Runaway tail on final note -> should trim cleanly instead of hanging at 18s
+        {"start_sec": 9.18, "end_sec": 18.00},
+    ]
+
+    refined = refine_pedal_intervals(raw_pedals, notes=notes, duration_sec=19.0)
+    assert len(refined) == 3
+    assert refined[0] == {"start_sec": 0.08, "end_sec": 1.9}
+    assert refined[1] == {"start_sec": 2.0, "end_sec": 2.95}
+    assert refined[2]["start_sec"] == 9.18
+    assert refined[2]["end_sec"] <= 12.1

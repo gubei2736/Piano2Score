@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
   Download,
   FileMusic,
   Moon,
@@ -22,7 +23,7 @@ interface TopPlayerBarProps {
   onTogglePlay: () => void;
   onRewind: () => void;
   playbackRate: number;
-  onToggleRate: () => void;
+  onChangePlaybackRate: (rate: number) => void;
   currentMeasure: number;
   currentSec: number;
   channel: ListeningChannel;
@@ -53,7 +54,7 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
   onTogglePlay,
   onRewind,
   playbackRate,
-  onToggleRate,
+  onChangePlaybackRate,
   currentMeasure,
   currentSec,
   channel,
@@ -65,6 +66,52 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
   onOpenExport,
   hasScore,
 }) => {
+  const [speedOpen, setSpeedOpen] = useState(false);
+  const [customRateInput, setCustomRateInput] = useState<string>(String(playbackRate));
+  const speedWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCustomRateInput(String(Number(playbackRate.toFixed(2))));
+  }, [playbackRate]);
+
+  useEffect(() => {
+    if (!speedOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (speedWrapRef.current && !speedWrapRef.current.contains(e.target as Node)) {
+        setSpeedOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSpeedOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [speedOpen]);
+
+  const applyRate = (raw: number) => {
+    if (!Number.isFinite(raw)) return;
+    const clamped = Math.round(Math.max(0.25, Math.min(2.5, raw)) * 100) / 100;
+    onChangePlaybackRate(clamped);
+    setCustomRateInput(String(clamped));
+  };
+
+  const commitCustomInput = () => {
+    const parsed = Number.parseFloat(customRateInput);
+    if (Number.isFinite(parsed)) {
+      applyRate(parsed);
+    } else {
+      setCustomRateInput(String(Number(playbackRate.toFixed(2))));
+    }
+  };
+
+  const speedPresets = [0.5, 0.75, 1.0, 1.25, 1.5];
+  const speedLabel = Number.isInteger(playbackRate * 10)
+    ? `${playbackRate.toFixed(1)}x`
+    : `${Number(playbackRate.toFixed(2))}x`;
   const channelOptions: { id: ListeningChannel; label: string }[] = [
     { id: "audio_only", label: "原曲" },
     { id: "both", label: "原曲 + 五线谱同听" },
@@ -148,16 +195,110 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
             {isPlaying ? "暂停" : "播放"}
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleRate}
-            disabled={!hasScore}
-            title="切换播放倍速 (1.0x / 0.75x)"
-            className="px-1.5 py-0.5 rounded text-[11px] mono-num hover:opacity-75 disabled:opacity-40 transition"
-            style={{ color: "var(--ink-muted)" }}
-          >
-            {playbackRate.toFixed(playbackRate === 1 ? 1 : 2)}x
-          </button>
+          <div ref={speedWrapRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setSpeedOpen((v) => !v)}
+              disabled={!hasScore}
+              title="自定义播放倍速 (0.25x - 2.50x)"
+              className="px-1.5 py-0.5 rounded text-[11px] mono-num inline-flex items-center gap-0.5 hover:opacity-80 disabled:opacity-40 transition"
+              style={{ color: playbackRate === 1 ? "var(--ink-muted)" : "var(--accent-primary)" }}
+            >
+              <span>{speedLabel}</span>
+              <ChevronDown className="w-3 h-3 opacity-70" />
+            </button>
+
+            {speedOpen && hasScore && (
+              <div
+                className="absolute right-0 top-9 z-50 w-56 rounded-xl border p-3 shadow-lg space-y-2.5"
+                style={{
+                  backgroundColor: "var(--bg-panel)",
+                  borderColor: "var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    播放倍速
+                  </span>
+                  <span className="mono-num" style={{ color: "var(--ink-muted)" }}>
+                    0.25x – 2.50x
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1">
+                  {speedPresets.map((preset) => {
+                    const active = Math.abs(playbackRate - preset) < 0.005;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => applyRate(preset)}
+                        className="h-6 rounded text-[10px] font-medium mono-num border transition"
+                        style={{
+                          backgroundColor: active ? "var(--accent-primary)" : "var(--bg-paper)",
+                          borderColor: active ? "var(--accent-primary)" : "var(--border-subtle)",
+                          color: active ? "#FFFFFF" : "var(--ink-primary)",
+                        }}
+                      >
+                        {preset}x
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <input
+                  type="range"
+                  min={0.25}
+                  max={2.5}
+                  step={0.05}
+                  value={Math.max(0.25, Math.min(2.5, playbackRate))}
+                  onChange={(e) => applyRate(Number.parseFloat(e.target.value))}
+                  className="w-full accent-[#2C5E4F] cursor-pointer"
+                />
+
+                <div className="flex items-center gap-1.5">
+                  <div
+                    className="flex-1 h-7 px-2 rounded-md border flex items-center gap-1"
+                    style={{
+                      backgroundColor: "var(--bg-paper)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <input
+                      type="number"
+                      min={0.25}
+                      max={2.5}
+                      step={0.05}
+                      value={customRateInput}
+                      onChange={(e) => setCustomRateInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitCustomInput();
+                          setSpeedOpen(false);
+                        }
+                      }}
+                      className="w-full bg-transparent text-xs mono-num outline-none"
+                      style={{ color: "var(--ink-primary)" }}
+                    />
+                    <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                      x
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      commitCustomInput();
+                      setSpeedOpen(false);
+                    }}
+                    className="h-7 px-2.5 rounded-md text-[11px] font-medium text-white shrink-0"
+                    style={{ backgroundColor: "var(--accent-primary)" }}
+                  >
+                    应用
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div

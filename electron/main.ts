@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -386,6 +386,11 @@ function registerIpcHandlers(): void {
     } catch {
       // ignore on platforms without titleBarOverlay support
     }
+  });
+
+  ipcMain.handle("p2s:write-clipboard", (_event, text: string) => {
+    clipboard.writeText(String(text ?? ""));
+    return true;
   });
 
   ipcMain.handle(
