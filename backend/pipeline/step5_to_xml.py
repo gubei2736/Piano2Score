@@ -367,6 +367,100 @@ def _populate_hand_part(
     )
 
 
+def _reduce_notes_for_beginners(
+    active_notes: list[dict[str, Any]],
+    notes_metadata: list[dict[str, Any]],
+    time_signature: str,
+    bar_ql: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Perform a true beginner piano reduction: single-note RH melody + sparse bass anchors."""
+    beat_ql = 1.5 if time_signature in COMPOUND_METERS else 1.0
+    lh_anchor_map: dict[str, float] = {
+        "2/4": 2.0,
+        "3/4": 3.0,
+        "4/4": 2.0,
+        "2/2": 2.0,
+        "6/8": 1.5,
+        "9/8": 1.5,
+        "12/8": 3.0,
+    }
+    lh_anchor_ql = lh_anchor_map.get(
+        time_signature.strip(),
+        max(1.0, bar_ql / 2.0) if bar_ql >= 2.0 else bar_ql,
+    )
+
+    rh_regular_by_on: dict[float, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    lh_regular_by_bucket: dict[tuple[int, int], list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    kept_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    for enr, meta in zip(active_notes, notes_metadata):
+        hand = enr.get("hand") or "right"
+        if enr.get("is_grace", False):
+            # Only manually pinned grace notes reach here in simplified mode
+            if enr.get("keep_grace", False):
+                kept_pairs.append((enr, meta))
+            continue
+        q_on = round(float(enr["onset_ql"]), 4)
+        if hand == "left":
+            m_idx = max(0, int((q_on + 1e-6) // bar_ql))
+            in_bar = max(0.0, q_on - m_idx * bar_ql)
+            b_idx = max(0, int((in_bar + 1e-6) // lh_anchor_ql))
+            lh_regular_by_bucket[(m_idx, b_idx)].append((enr, meta))
+        else:
+            rh_regular_by_on[q_on].append((enr, meta))
+
+    # Right hand: collapse simultaneous chord stacks to single top melody note
+    for q_on in sorted(rh_regular_by_on.keys()):
+        group = rh_regular_by_on[q_on]
+        best_enr, best_meta = max(
+            group,
+            key=lambda pair: (
+                int(pair[0]["midi"]),
+                float(pair[0].get("p_conf") or 0.9),
+            ),
+        )
+        enr_copy = dict(best_enr)
+        meta_copy = dict(best_meta)
+        dur = _decompose_clean_duration(max(0.5, float(enr_copy["duration_ql"])), 0.5)
+        enr_copy["duration_ql"] = round(dur, 6)
+        meta_copy["duration_ql"] = round(dur, 4)
+        kept_pairs.append((enr_copy, meta_copy))
+
+    # Left hand: pick 1-2 sustained bass root anchors per measure on strong metric positions
+    for (m_idx, b_idx) in sorted(lh_regular_by_bucket.keys()):
+        bucket = lh_regular_by_bucket[(m_idx, b_idx)]
+        anchor_on = round(m_idx * bar_ql + b_idx * lh_anchor_ql, 6)
+        chosen_enr, chosen_meta = min(
+            bucket,
+            key=lambda pair: (
+                0 if abs(float(pair[0]["onset_ql"]) - anchor_on) < 0.26 else 1,
+                int(pair[0]["midi"]),
+                abs(float(pair[0]["onset_ql"]) - anchor_on),
+            ),
+        )
+        enr_copy = dict(chosen_enr)
+        meta_copy = dict(chosen_meta)
+        offset_in_m = round(anchor_on - m_idx * bar_ql, 6)
+        m_num = m_idx + 1
+        beat_in_m = round(1.0 + offset_in_m / beat_ql, 2)
+        room_in_bar = round((m_idx + 1) * bar_ql - anchor_on, 6)
+        dur_target = min(max(1.0, lh_anchor_ql), max(0.5, room_in_bar))
+        dur = _decompose_clean_duration(dur_target, 0.5)
+
+        enr_copy["onset_ql"] = anchor_on
+        enr_copy["duration_ql"] = round(dur, 6)
+        enr_copy["measure"] = m_num
+        enr_copy["beat"] = beat_in_m
+
+        meta_copy["duration_ql"] = round(dur, 4)
+        meta_copy["measure"] = m_num
+        meta_copy["beat"] = beat_in_m
+        kept_pairs.append((enr_copy, meta_copy))
+
+    kept_pairs.sort(key=lambda pair: (float(pair[0]["onset_ql"]), -int(pair[0]["midi"])))
+    return [p[0] for p in kept_pairs], [p[1] for p in kept_pairs]
+
+
 def build_musicxml_and_metadata(
     notes: list[dict[str, Any]],
     pedal_intervals: list[dict[str, Any]],
@@ -468,6 +562,14 @@ def build_musicxml_and_metadata(
         key_obj = parse_key_string(resolved_key)
 
     # Align displayed pitch spelling (e.g. Bb4 instead of A#4 in Eb Major) with resolved key
+    if simplicity_mode == "simplified" and active_notes:
+        active_notes, notes_metadata = _reduce_notes_for_beginners(
+            active_notes,
+            notes_metadata,
+            time_signature,
+            bar_ql,
+        )
+
     diatonic_map = _build_key_diatonic_map(key_obj)
     for enr, meta in zip(active_notes, notes_metadata):
         spelled_name = _spell_pitch_for_key(int(enr["midi"]), key_obj, diatonic_map).nameWithOctave.replace("-", "b")

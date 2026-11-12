@@ -22,9 +22,93 @@ interface SheetCanvasProps {
   isDark: boolean;
   forceLightPaper: boolean;
   onTogglePaperTheme: () => void;
+  onRegisterPrintPrepare?: (fn: (() => Promise<() => void>) | null) => void;
 }
 
 const COMPOUND_METERS = new Set(["6/8", "9/8", "12/8"]);
+
+function buildMeasurePitchQueues(notesMetadata: NoteMetadata[]): Map<string, NoteMetadata[]> {
+  const queues = new Map<string, NoteMetadata[]>();
+  const sorted = [...notesMetadata]
+    .filter((n) => !n.deleted)
+    .sort((a, b) => a.onset_sec - b.onset_sec);
+  for (const n of sorted) {
+    const key = `${n.measure}:${n.midi}`;
+    const list = queues.get(key);
+    if (list) list.push(n);
+    else queues.set(key, [n]);
+  }
+  return queues;
+}
+
+function resolveGraphicalNoteElements(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  gNote: any,
+  scopeRoot: ParentNode
+): { liveEl: SVGGElement; headEl: SVGGElement } | null {
+  const svgNoteEl = gNote.getSVGGElement?.() as SVGGElement | undefined;
+  const svgId = gNote.getSVGId?.() as string | undefined;
+  const liveEl =
+    (svgId ? (scopeRoot.querySelector(`#vf-${svgId}`) as SVGGElement | null) : null) || svgNoteEl;
+  if (!liveEl) return null;
+
+  const noteGroup = Array.from(liveEl.children).find((c) => c.classList.contains("vf-note"));
+  const noteHeads = (
+    noteGroup
+      ? Array.from(noteGroup.children).filter((c) => c.classList.contains("vf-notehead"))
+      : Array.from(liveEl.querySelectorAll(".vf-notehead"))
+  ) as SVGGElement[];
+  const vfIdxRaw = gNote.vfnoteIndex ?? gNote.vfnote?.[1];
+  const vfIdx = typeof vfIdxRaw === "number" ? vfIdxRaw : null;
+  const headEl =
+    (vfIdx !== null && vfIdx >= 0 && vfIdx < noteHeads.length ? noteHeads[vfIdx] : null) ||
+    (noteHeads.length === 1 ? noteHeads[0] : null) ||
+    liveEl;
+  return { liveEl, headEl };
+}
+
+function matchAndColorGraphicalNote(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  gNote: any,
+  liveEl: SVGGElement,
+  headEl: SVGGElement,
+  mNumber: number,
+  isBass: boolean,
+  reviewQueues: Map<string, NoteMetadata[]>,
+  consumedCounts: Map<string, number>
+): { matchedMeta: NoteMetadata | undefined; colorHex: string | null } {
+  const srcNote = gNote.sourceNote;
+  if (srcNote?.isRest?.()) return { matchedMeta: undefined, colorHex: null };
+
+  const halfTone = srcNote?.halfTone;
+  const midi = typeof halfTone === "number" ? Math.round(halfTone) + 12 : null;
+  let matchedMeta: NoteMetadata | undefined;
+  if (midi !== null) {
+    const lookupKey = `${mNumber}:${midi}`;
+    const queue = reviewQueues.get(lookupKey);
+    if (queue && queue.length > 0) {
+      const used = consumedCounts.get(lookupKey) ?? 0;
+      matchedMeta = queue[Math.min(used, queue.length - 1)];
+      consumedCounts.set(lookupKey, used + 1);
+    }
+  }
+
+  if (isBass && !liveEl.dataset.bassStyled) {
+    liveEl.dataset.bassStyled = "1";
+    liveEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
+      node.setAttribute("fill", "#3B6E8C");
+      node.setAttribute("stroke", "#3B6E8C");
+    });
+  }
+  const colorHex = matchedMeta?.needs_review ? "#C87D20" : isBass ? "#3B6E8C" : null;
+  if (colorHex && (headEl !== liveEl || matchedMeta?.needs_review)) {
+    headEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
+      node.setAttribute("fill", colorHex);
+      node.setAttribute("stroke", colorHex);
+    });
+  }
+  return { matchedMeta, colorHex };
+}
 
 interface CursorCoords {
   x: number;
@@ -55,8 +139,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   isDark,
   forceLightPaper,
   onTogglePaperTheme,
+  onRegisterPrintPrepare,
 }) => {
   const osmdContainerRef = useRef<HTMLDivElement | null>(null);
+  const printRootRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
@@ -182,19 +268,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         }
 
         // Pre-index notes by measure & MIDI pitch (OSMD halfTone = MIDI - 12)
-        const reviewQueues = new Map<string, NoteMetadata[]>();
-        const sortedNotes = [...notesMetadata]
-          .filter((n) => !n.deleted)
-          .sort((a, b) => a.onset_sec - b.onset_sec);
-        for (const n of sortedNotes) {
-          const key = `${n.measure}:${n.midi}`;
-          const list = reviewQueues.get(key);
-          if (list) {
-            list.push(n);
-          } else {
-            reviewQueues.set(key, [n]);
-          }
-        }
+        const reviewQueues = buildMeasurePitchQueues(notesMetadata);
         const consumedCounts = new Map<string, number>();
 
         // Lock 100% engraving width so patches never reflow differently when zoomed
@@ -227,7 +301,41 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           }
         >();
         const noteElMap = new Map<string, SVGGElement>();
+        const noteMetaById = new Map<string, NoteMetadata>();
         const svgEl = container.querySelector("svg") as SVGSVGElement | null;
+
+        const pickBestNoteAtPointer = (
+          ev: MouseEvent,
+          scopeRoot: ParentNode,
+          fallback: NoteMetadata
+        ): NoteMetadata => {
+          const candidates = Array.from(scopeRoot.querySelectorAll("[data-note-id]"));
+          let bestMeta: NoteMetadata | null = null;
+          let bestScore = Infinity;
+          for (const candidate of candidates) {
+            const noteId = (candidate as HTMLElement).dataset.noteId;
+            if (!noteId) continue;
+            const meta = noteMetaById.get(noteId);
+            if (!meta) continue;
+            const rect = candidate.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const dxOutside = Math.max(0, rect.left - ev.clientX, ev.clientX - rect.right);
+            const dyOutside = Math.max(0, rect.top - ev.clientY, ev.clientY - rect.bottom);
+            if (dxOutside > 10 || dyOutside > 14) continue;
+            const cx = rect.left + rect.width * 0.5;
+            const cy = rect.top + rect.height * 0.5;
+            const score =
+              Math.abs(ev.clientY - cy) +
+              Math.abs(ev.clientX - cx) * 0.35 +
+              dyOutside * 2 +
+              dxOutside * 2;
+            if (score < bestScore) {
+              bestScore = score;
+              bestMeta = meta;
+            }
+          }
+          return bestMeta || fallback;
+        };
 
         if (svgEl && osmd.GraphicSheet && osmd.GraphicSheet.MeasureList) {
           svgEl.style.width = "";
@@ -286,17 +394,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 const relKey = Math.round(rawRelQl * 1000) / 1000;
 
                 for (const gve of se.graphicalVoiceEntries) {
+                  const isBass = sIdx === 1;
                   for (const gNote of gve.notes) {
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const svgNoteEl = (gNote as any).getSVGGElement?.() as SVGGElement | undefined;
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const svgId = (gNote as any).getSVGId?.() as string | undefined;
-                    const liveEl =
-                      (svgId ? (document.getElementById(`vf-${svgId}`) as SVGGElement | null) : null) ||
-                      svgNoteEl;
-                    if (!liveEl) continue;
+                    const resolved = resolveGraphicalNoteElements(gNote, document);
+                    if (!resolved) continue;
+                    const { liveEl, headEl } = resolved;
 
-                    const headEl = (liveEl.querySelector(".vf-notehead") as Element | null) || liveEl;
                     const r = headEl.getBoundingClientRect();
                     if (r.width > 0 && r.height > 0) {
                       const xCenter = r.left + r.width * 0.5 - svgRect.left;
@@ -310,45 +413,37 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                       maxBottom = Math.max(maxBottom, r.bottom - svgRect.top);
                     }
 
-                    const srcNote = gNote.sourceNote;
-                    if (srcNote?.isRest?.()) continue;
-
-                    const halfTone = srcNote?.halfTone;
-                    const midi = typeof halfTone === "number" ? Math.round(halfTone) + 12 : null;
-                    let matchedMeta: NoteMetadata | undefined;
-                    if (midi !== null) {
-                      const lookupKey = `${mNumber}:${midi}`;
-                      const queue = reviewQueues.get(lookupKey);
-                      if (queue && queue.length > 0) {
-                        const used = consumedCounts.get(lookupKey) ?? 0;
-                        matchedMeta = queue[Math.min(used, queue.length - 1)];
-                        consumedCounts.set(lookupKey, used + 1);
-                      }
-                    }
-
-                    // Color bass staff notes & review notes cleanly
-                    const isBass = sIdx === 1;
-                    const colorHex = matchedMeta?.needs_review
-                      ? "#C87D20"
-                      : isBass
-                      ? "#3B6E8C"
-                      : null;
-                    if (colorHex) {
-                      liveEl.querySelectorAll("path, ellipse, rect").forEach((node) => {
-                        node.setAttribute("fill", colorHex);
-                        node.setAttribute("stroke", colorHex);
-                      });
-                    }
+                    const { matchedMeta, colorHex } = matchAndColorGraphicalNote(
+                      gNote,
+                      liveEl,
+                      headEl,
+                      mNumber,
+                      isBass,
+                      reviewQueues,
+                      consumedCounts
+                    );
 
                     if (matchedMeta) {
-                      noteElMap.set(matchedMeta.id, liveEl);
-                      liveEl.dataset.noteId = matchedMeta.id;
-                      liveEl.dataset.baseColor = colorHex || "";
-                      liveEl.style.cursor = "pointer";
-                      liveEl.onclick = (ev) => {
+                      const noteMeta = matchedMeta;
+                      noteElMap.set(noteMeta.id, headEl);
+                      noteMetaById.set(noteMeta.id, noteMeta);
+                      headEl.dataset.noteId = noteMeta.id;
+                      headEl.dataset.baseColor = colorHex || "";
+                      headEl.style.cursor = "pointer";
+                      headEl.onclick = (ev) => {
                         ev.stopPropagation();
-                        onSelectNoteRef.current(matchedMeta!);
+                        onSelectNoteRef.current(
+                          pickBestNoteAtPointer(ev, svgEl, noteMeta)
+                        );
                       };
+                      if (!liveEl.dataset.chordClickBound) {
+                        liveEl.dataset.chordClickBound = "1";
+                        liveEl.style.cursor = "pointer";
+                        liveEl.onclick = (ev) => {
+                          ev.stopPropagation();
+                          onSelectNoteRef.current(pickBestNoteAtPointer(ev, svgEl, noteMeta));
+                        };
+                      }
                     }
                   }
                 }
@@ -556,7 +651,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         node.setAttribute("stroke", "#E11D48");
       });
 
-      const headEl = (svgEl.querySelector(".vf-notehead") as Element | null) || svgEl;
+      const headEl = svgEl.classList.contains("vf-notehead")
+        ? svgEl
+        : (svgEl.querySelector(".vf-notehead") as Element | null) || svgEl;
       const headRect = headEl.getBoundingClientRect();
       const pad = 7;
       if (headRect.width > 0 && headRect.height > 0) {
@@ -614,6 +711,180 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const scale = zoomPct / 100;
 
   const tempoUnitSymbol = COMPOUND_METERS.has(detectedTimeSignature) ? "♩." : "♩";
+
+  // Build paginated A4-Portrait vector SVG sheets inside #p2s-print-root before printing / PDF export
+  useEffect(() => {
+    const preparePrintPages = async (): Promise<() => void> => {
+      const printRoot = printRootRef.current;
+      if (!printRoot || !musicxmlContent) {
+        return () => {};
+      }
+
+      const cleanup = () => {
+        document.documentElement.classList.remove("p2s-has-print-pages");
+        printRoot.innerHTML = "";
+      };
+      cleanup();
+
+      const tempHost = document.createElement("div");
+      tempHost.style.position = "fixed";
+      tempHost.style.left = "-10000px";
+      tempHost.style.top = "0";
+      tempHost.style.width = "718px";
+      tempHost.style.background = "#ffffff";
+      tempHost.style.color = "#000000";
+      tempHost.style.opacity = "0";
+      tempHost.style.pointerEvents = "none";
+      document.body.appendChild(tempHost);
+
+      try {
+        const printOsmd = new OpenSheetMusicDisplay(tempHost, {
+          autoResize: false,
+          backend: "svg",
+          drawTitle: false,
+          drawSubtitle: false,
+          drawComposer: false,
+          drawPartNames: false,
+          drawCredits: false,
+          drawingParameters: "default",
+          pageFormat: "190x228",
+        });
+        await printOsmd.load(musicxmlContent);
+        printOsmd.Zoom = 1.0;
+        printOsmd.render();
+
+        // Color bass notes & review notes cleanly on paginated SVGs
+        const reviewQueues = buildMeasurePitchQueues(notesMetadata);
+        const consumedCounts = new Map<string, number>();
+
+        const mList = printOsmd.GraphicSheet?.MeasureList || [];
+        for (let mIdx = 0; mIdx < mList.length; mIdx++) {
+          const staves = mList[mIdx];
+          if (!staves || staves.length === 0) continue;
+          const mNumber = staves[0]?.MeasureNumber > 0 ? staves[0].MeasureNumber : mIdx + 1;
+          for (let sIdx = 0; sIdx < staves.length; sIdx++) {
+            const gMeasure = staves[sIdx];
+            if (!gMeasure) continue;
+            const isBass = sIdx === 1;
+            for (const se of gMeasure.staffEntries) {
+              for (const gve of se.graphicalVoiceEntries) {
+                for (const gNote of gve.notes) {
+                  const resolved = resolveGraphicalNoteElements(gNote, tempHost);
+                  if (!resolved) continue;
+                  matchAndColorGraphicalNote(
+                    gNote,
+                    resolved.liveEl,
+                    resolved.headEl,
+                    mNumber,
+                    isBass,
+                    reviewQueues,
+                    consumedCounts
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        const pageDivs = Array.from(
+          tempHost.querySelectorAll("div[id^='osmdCanvasPage']")
+        ) as HTMLElement[];
+        const pages = pageDivs.length > 0 ? pageDivs : [tempHost];
+
+        pages.forEach((pageEl, pageIdx) => {
+          const pageWrapper = document.createElement("section");
+          pageWrapper.className = "print-page-sheet";
+
+          if (pageIdx === 0) {
+            const headerDiv = document.createElement("div");
+            headerDiv.style.display = "flex";
+            headerDiv.style.alignItems = "flex-end";
+            headerDiv.style.justifyContent = "space-between";
+            headerDiv.style.borderBottom = "1px solid rgba(128, 125, 118, 0.35)";
+            headerDiv.style.paddingBottom = "10px";
+            headerDiv.style.marginBottom = "12px";
+
+            const leftDiv = document.createElement("div");
+            const h1 = document.createElement("h1");
+            h1.className = "serif-music text-2xl font-bold tracking-tight";
+            h1.style.color = "#1C1B18";
+            h1.textContent = title;
+            const metaP = document.createElement("p");
+            metaP.className = "text-xs mt-1";
+            metaP.style.color = "#5A574F";
+            metaP.textContent = `调号：${detectedKey} · 拍号：${detectedTimeSignature} · 速度：${tempoUnitSymbol} = ${Math.round(
+              averageBpm
+            )}`;
+            leftDiv.appendChild(h1);
+            leftDiv.appendChild(metaP);
+            headerDiv.appendChild(leftDiv);
+
+            if (composerSubtitle) {
+              const rightDiv = document.createElement("div");
+              rightDiv.className = "serif-music text-sm font-medium";
+              rightDiv.style.color = "#1C1B18";
+              rightDiv.textContent = composerSubtitle;
+              headerDiv.appendChild(rightDiv);
+            }
+            pageWrapper.appendChild(headerDiv);
+          }
+
+          pageEl.querySelectorAll("svg").forEach((svg) => {
+            const vb = svg.viewBox?.baseVal;
+            const attrW = Number.parseFloat(svg.getAttribute("width") || "0");
+            const attrH = Number.parseFloat(svg.getAttribute("height") || "0");
+            const baseW = (vb && vb.width > 0 ? vb.width : attrW) || 718;
+            const baseH = (vb && vb.height > 0 ? vb.height : attrH) || 862;
+            svg.setAttribute("viewBox", `0 0 ${baseW} ${baseH}`);
+            svg.removeAttribute("width");
+            svg.removeAttribute("height");
+            svg.style.width = "100%";
+            svg.style.height = "auto";
+            svg.style.maxWidth = "100%";
+            svg.style.display = "block";
+          });
+
+          pageEl.style.width = "100%";
+          pageEl.style.height = "auto";
+          pageEl.style.margin = "0";
+          pageWrapper.appendChild(pageEl);
+          printRoot.appendChild(pageWrapper);
+        });
+
+        document.documentElement.classList.add("p2s-has-print-pages");
+      } catch (err) {
+        console.error("Failed to prepare paginated print sheets:", err);
+        cleanup();
+      } finally {
+        tempHost.remove();
+      }
+
+      return cleanup;
+    };
+
+    onRegisterPrintPrepare?.(preparePrintPages);
+    const handleAfterPrint = () => {
+      document.documentElement.classList.remove("p2s-has-print-pages");
+      if (printRootRef.current) {
+        printRootRef.current.innerHTML = "";
+      }
+    };
+    window.addEventListener("afterprint", handleAfterPrint);
+    return () => {
+      onRegisterPrintPrepare?.(null);
+      window.removeEventListener("afterprint", handleAfterPrint);
+    };
+  }, [
+    musicxmlContent,
+    notesMetadata,
+    title,
+    composerSubtitle,
+    detectedKey,
+    detectedTimeSignature,
+    averageBpm,
+    tempoUnitSymbol,
+    onRegisterPrintPrepare,
+  ]);
 
   return (
     <main
@@ -692,6 +963,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         </div>
       </div>
 
+      {/* Dedicated paginated A4 print container populated right before PDF export */}
+      <div id="p2s-print-root" ref={printRootRef} className="hidden" aria-hidden="true" />
+
       {/* Score Paper Container */}
       <div
         ref={sheetRef}
@@ -699,7 +973,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           width: baseSvgSize ? `${Math.max(520, Math.round(baseSvgSize.width * scale + 64))}px` : undefined,
           maxWidth: baseSvgSize ? "none" : "960px",
         }}
-        className={`score-sheet relative mx-auto rounded-xl px-8 py-7 min-h-[540px] ${
+        className={`screen-score-sheet score-sheet relative mx-auto rounded-xl px-8 py-7 min-h-[540px] ${
           isDark && forceLightPaper ? "force-light-paper" : ""
         }`}
       >
@@ -712,18 +986,15 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               <span className="mono-num">{Math.round(averageBpm)}</span>
             </p>
           </div>
-          <div className="text-right">
-            <div className="serif-music text-sm font-medium">
-              {composerSubtitle || "Piano2Score AI Transcription"}
+          {composerSubtitle && (
+            <div className="text-right">
+              <div className="serif-music text-sm font-medium">{composerSubtitle}</div>
             </div>
-            <div className="text-[11px] mt-1" style={{ color: "var(--ink-muted)" }}>
-              右手主色 · 左手蓝色 · 琥珀色为待确认音
-            </div>
-          </div>
+          )}
         </div>
 
         {/* Zoomable Vector SVG Stage */}
-        <div>
+        <div className="print-score-stage">
           <div
             ref={stageRef}
             className="relative"

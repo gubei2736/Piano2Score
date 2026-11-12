@@ -60,9 +60,9 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
   hasScore,
 }) => {
   const channelOptions: { id: ListeningChannel; label: string }[] = [
-    { id: "audio_only", label: "只听原曲" },
+    { id: "audio_only", label: "原曲" },
     { id: "both", label: "原曲 + 五线谱同听" },
-    { id: "score_only", label: "只听五线谱" },
+    { id: "score_only", label: "五线谱" },
   ];
 
   return (
@@ -73,16 +73,8 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
         borderColor: "var(--border-subtle)",
       }}
     >
-      {/* Left: Brand, Track Switcher & Import */}
+      {/* Left: Track Switcher & Import */}
       <div className="flex items-center gap-2.5 min-w-0">
-        <div className="flex items-center gap-2 shrink-0">
-          <img
-            src="./icon.png"
-            alt="Piano2Score Logo"
-            className="w-7 h-7 rounded-lg object-cover shrink-0 shadow-sm"
-          />
-          <span className="font-semibold text-sm tracking-tight">Piano2Score</span>
-        </div>
 
         <select
           value={activeTrackId}

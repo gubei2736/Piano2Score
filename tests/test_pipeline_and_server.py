@@ -709,3 +709,96 @@ def test_requantize_single_note_accept_review(tmp_path: Path) -> None:
         assert by_id[target_note["id"]]["deleted"] is False
         remaining_review = [n for n in updated["notes_metadata"] if n["needs_review"]]
         assert len(remaining_review) == 1
+
+
+def test_simplified_mode_reduces_chords_and_dense_accompaniment() -> None:
+    """Simplified beginner mode thins chords to top melody and LH accompaniment to sparse anchors."""
+    from backend.pipeline.step5_to_xml import build_musicxml_and_metadata
+
+    # 2 bars of 4/4 at 120 BPM (0.5s per quarter note)
+    raw_notes: list[dict] = []
+    # Right hand: 4 beats of 3-note chords per bar (= 24 RH notes across 2 bars)
+    rh_chords = [
+        (0.0, [60, 64, 72]),
+        (0.5, [62, 65, 74]),
+        (1.0, [64, 67, 76]),
+        (1.5, [60, 64, 72]),
+        (2.0, [65, 69, 77]),
+        (2.5, [64, 67, 76]),
+        (3.0, [62, 65, 74]),
+        (3.5, [60, 64, 72]),
+    ]
+    for idx, (t_on, midis) in enumerate(rh_chords):
+        for k, midi in enumerate(midis):
+            raw_notes.append(
+                {
+                    "id": f"rh_{idx}_{k}",
+                    "midi": midi,
+                    "t_on": t_on,
+                    "t_off": t_on + 0.45,
+                    "hand": "right",
+                    "p_conf": 0.95,
+                    "is_grace": False,
+                }
+            )
+    # Left hand: 16 eighth-note Alberti notes across 2 bars (= 16 LH notes)
+    alberti_midis = [48, 55, 52, 55] * 4
+    for idx, midi in enumerate(alberti_midis):
+        t_on = idx * 0.25
+        raw_notes.append(
+            {
+                "id": f"lh_{idx}",
+                "midi": midi,
+                "t_on": t_on,
+                "t_off": t_on + 0.22,
+                "hand": "left",
+                "p_conf": 0.92,
+                "is_grace": False,
+            }
+        )
+    # Grace note that should be pruned in simplified mode
+    raw_notes.append(
+        {
+            "id": "gr_1",
+            "midi": 71,
+            "t_on": 0.97,
+            "t_off": 1.0,
+            "hand": "right",
+            "p_conf": 0.85,
+            "is_grace": True,
+        }
+    )
+
+    sec_to_ql = lambda s: s * 2.0
+    std_xml, _, std_meta, _ = build_musicxml_and_metadata(
+        notes=raw_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=120.0,
+        override_key="C Major",
+        simplicity_mode="standard",
+        quantize_grid="1/16",
+    )
+    smp_xml, _, smp_meta, _ = build_musicxml_and_metadata(
+        notes=raw_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=120.0,
+        override_key="C Major",
+        simplicity_mode="simplified",
+        quantize_grid="1/16",
+    )
+
+    assert len(std_meta) == 41
+    # Simplified keeps 8 single-note RH melody tones + 4 half-note LH anchors = 12 notes (70% fewer!)
+    assert len(smp_meta) == 12
+    smp_rh = [n for n in smp_meta if n["hand"] == "right"]
+    smp_lh = [n for n in smp_meta if n["hand"] == "left"]
+    assert len(smp_rh) == 8
+    assert [n["midi"] for n in smp_rh] == [72, 74, 76, 72, 77, 76, 74, 72]
+    assert len(smp_lh) == 4
+    assert all(n["duration_ql"] == 2.0 for n in smp_lh)
+    assert "<chord" not in smp_xml
+    assert "<chord" in std_xml

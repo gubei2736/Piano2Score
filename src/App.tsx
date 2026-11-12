@@ -12,7 +12,7 @@ import {
   type StagedDraftItem,
   type WorkspaceTrackItem,
 } from "./components/WorkspaceSidebar";
-import { DEMO_JOB_RESULT } from "./demo/sampleScore";
+import { DEMO_JOB_RESULT, DEMO_MUSICXML, DEMO_SIMPLIFIED_MUSICXML } from "./demo/sampleScore";
 import type {
   BackendConfig,
   ExportFormat,
@@ -156,6 +156,7 @@ export function App(): React.ReactElement {
   const rafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
+  const preparePrintRef = useRef<(() => Promise<() => void>) | null>(null);
   const isPlayingRef = useRef<boolean>(false);
   isPlayingRef.current = isPlaying;
 
@@ -1072,9 +1073,17 @@ export function App(): React.ReactElement {
     }
 
     if (activeTrack.isDemo || !backendConfig) {
+      const targetSimplicity = req.simplicity_mode ?? activeResult.simplicity_mode ?? "standard";
+      const baseNotes = activeTrack.isDemo
+        ? DEMO_JOB_RESULT.notes_metadata.filter(
+            (n) => !(targetSimplicity === "simplified" && n.is_grace && !nextPatches[n.id]?.keep_grace)
+          )
+        : activeResult.notes_metadata;
       // Pure frontend reactive update for Demo preview
-      const updatedNotes = activeResult.notes_metadata.map((n) => {
-        const patch = (req.note_patches || []).find((x) => x.id === n.id);
+      const updatedNotes = baseNotes.map((n) => {
+        const patch = activeTrack.isDemo
+          ? nextPatches[n.id]
+          : (req.note_patches || []).find((x) => x.id === n.id);
         if (!patch) return n;
         const nextMidi = n.midi + (patch.midi_offset || 0);
         const nextHand = patch.hand ?? n.hand;
@@ -1091,7 +1100,12 @@ export function App(): React.ReactElement {
         detected_key: req.override_key ?? activeResult.detected_key,
         detected_time_signature:
           req.override_time_signature ?? activeResult.detected_time_signature,
-        simplicity_mode: req.simplicity_mode ?? activeResult.simplicity_mode,
+        simplicity_mode: targetSimplicity,
+        musicxml_content: activeTrack.isDemo
+          ? targetSimplicity === "simplified"
+            ? DEMO_SIMPLIFIED_MUSICXML
+            : DEMO_MUSICXML
+          : activeResult.musicxml_content,
         notes_metadata: updatedNotes,
       };
       setTracks((prev) => ({
@@ -1200,13 +1214,22 @@ export function App(): React.ReactElement {
     setShowExportModal(false);
 
     if (exportFormat === "pdf") {
-      if (window.piano2score) {
-        const res = await window.piano2score.exportPdf(`${baseName}.pdf`);
-        if (!res.canceled) {
-          showToast("已成功导出高清矢量 PDF 五线谱！");
+      let cleanupPrint: (() => void) | undefined;
+      try {
+        cleanupPrint = await preparePrintRef.current?.();
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+        if (window.piano2score) {
+          const res = await window.piano2score.exportPdf(`${baseName}.pdf`);
+          if (!res.canceled) {
+            showToast("已成功导出高清矢量 PDF 五线谱！");
+          }
+        } else {
+          window.print();
         }
-      } else {
-        window.print();
+      } finally {
+        cleanupPrint?.();
       }
       return;
     }
@@ -1293,7 +1316,7 @@ export function App(): React.ReactElement {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden">
+    <div className="print-flow h-screen w-screen flex flex-col overflow-hidden">
       {typeof window !== "undefined" && window.piano2score && (
         <div
           className="no-print titlebar-drag h-8 px-3.5 border-b flex items-center justify-between shrink-0 select-none text-xs"
@@ -1312,7 +1335,6 @@ export function App(): React.ReactElement {
             <span className="font-medium truncate" style={{ color: "var(--ink-primary)" }}>
               Piano2Score
             </span>
-            <span className="truncate opacity-80">纯钢琴音频转五线谱</span>
           </div>
         </div>
       )}
@@ -1511,7 +1533,7 @@ export function App(): React.ReactElement {
       )}
 
       {viewStage === "workbench" && activeResult && (
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="print-flow flex-1 flex min-h-0 overflow-hidden">
           <WorkspaceSidebar
             tracks={sidebarTracks}
             activeTrackId={activeTrackId}
@@ -1528,10 +1550,10 @@ export function App(): React.ReactElement {
             onJumpMeasure={handleJumpMeasure}
           />
 
-          <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          <div className="print-flow flex-1 flex flex-col min-w-0 min-h-0">
             <SheetCanvas
               title={activeResult.title || activeResult.audio_filename || "Piano2Score"}
-              composerSubtitle={activeTrack?.isDemo ? "Frédéric Chopin" : "Transkun V2 + Beat This"}
+              composerSubtitle={activeTrack?.isDemo ? "Frédéric Chopin" : undefined}
               detectedKey={activeResult.detected_key}
               detectedTimeSignature={activeResult.detected_time_signature}
               averageBpm={activeResult.average_bpm}
@@ -1547,6 +1569,9 @@ export function App(): React.ReactElement {
               isDark={isDark}
               forceLightPaper={forceLightPaper}
               onTogglePaperTheme={() => setForceLightPaper((v) => !v)}
+              onRegisterPrintPrepare={(fn) => {
+                preparePrintRef.current = fn;
+              }}
             />
 
             <AudioSyncStrip

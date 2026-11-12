@@ -112,31 +112,78 @@ body,
 @media print {
   @page {
     size: A4 portrait;
-    margin: 12mm;
+    margin: 10mm;
   }
 
   html,
   body,
-  #root {
+  #root,
+  .print-flow,
+  .workbench-canvas {
+    display: block !important;
+    position: static !important;
     height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
     overflow: visible !important;
     background: #ffffff !important;
+    background-image: none !important;
     color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
   }
 
   .no-print {
     display: none !important;
   }
 
-  .print-only-container,
-  .workbench-canvas {
+  html.p2s-has-print-pages .screen-score-sheet {
+    display: none !important;
+  }
+
+  html.p2s-has-print-pages #p2s-print-root {
     display: block !important;
-    overflow: visible !important;
-    height: auto !important;
+    width: 100% !important;
+  }
+
+  .print-page-sheet {
+    width: 100% !important;
     background: #ffffff !important;
-    background-image: none !important;
+    color: #000000 !important;
     padding: 0 !important;
     margin: 0 !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .print-page-sheet:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  .print-page-sheet div[id^="osmdCanvasPage"] {
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+
+  .print-page-sheet svg,
+  .score-sheet svg {
+    width: 100% !important;
+    height: auto !important;
+    max-width: 100% !important;
+    display: block !important;
+  }
+
+  .print-page-sheet svg *,
+  .score-sheet svg * {
+    filter: none !important;
   }
 
   .score-sheet {
@@ -144,16 +191,21 @@ body,
     background: #ffffff !important;
     color: #000000 !important;
     width: 100% !important;
-    max-width: none !important;
+    max-width: 100% !important;
+    min-height: 0 !important;
+    border-radius: 0 !important;
     margin: 0 !important;
     padding: 0 !important;
     transform: none !important;
   }
 
-  .score-sheet svg text,
-  .score-sheet svg path,
-  .score-sheet svg rect {
-    filter: none !important;
+  .print-score-stage,
+  .print-score-stage > div,
+  .score-sheet div[id^="osmdCanvasPage"] {
+    width: 100% !important;
+    height: auto !important;
+    transform: none !important;
+    margin: 0 !important;
   }
 
   .osmd-cursor-overlay,

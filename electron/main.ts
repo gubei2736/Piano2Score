@@ -226,7 +226,7 @@ function createWindow(): void {
     height: 920,
     minWidth: 1120,
     minHeight: 720,
-    title: "Piano2Score - 纯钢琴音频转五线谱",
+    title: "Piano2Score",
     ...(appIcon ? { icon: appIcon } : {}),
     backgroundColor: isDark ? "#121211" : "#EFECE6",
     autoHideMenuBar: true,

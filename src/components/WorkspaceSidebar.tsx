@@ -194,13 +194,13 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         </div>
 
         {activeTrackItem && (
-          <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+          <div className="mt-2.5">
             <button
               type="button"
               data-testid="stage-active-track"
               onClick={() => onStageTrack(activeTrackItem.id)}
               title="保存当前校对进度以便以后继续编辑"
-              className="h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1 hover:opacity-85 transition"
+              className="w-full h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1 hover:opacity-85 transition"
               style={{
                 backgroundColor: activeTrackItem.isStaged ? "rgba(44, 94, 79, 0.12)" : "var(--bg-paper)",
                 borderColor: activeTrackItem.isStaged ? "var(--accent-primary)" : "var(--border-subtle)",
@@ -209,20 +209,6 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             >
               <BookmarkPlus className="w-3 h-3 shrink-0" />
               {activeTrackItem.isStaged ? "更新暂存" : "暂存曲目"}
-            </button>
-            <button
-              type="button"
-              data-testid="delete-active-track"
-              onClick={() => onDeleteTrack(activeTrackItem.id)}
-              title="删除当前曲目及关联缓存"
-              className="h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1 text-red-600 dark:text-red-400 hover:bg-red-500/10 transition"
-              style={{
-                backgroundColor: "var(--bg-paper)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              <Trash2 className="w-3 h-3 shrink-0" />
-              删除当前
             </button>
           </div>
         )}
