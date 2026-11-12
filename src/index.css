@@ -112,7 +112,7 @@ body,
 @media print {
   @page {
     size: A4 portrait;
-    margin: 10mm;
+    margin: 8mm;
   }
 
   html,
@@ -151,7 +151,11 @@ body,
   }
 
   .print-page-sheet {
+    display: flex !important;
+    flex-direction: column !important;
+    min-height: 277mm;
     width: 100% !important;
+    box-sizing: border-box !important;
     background: #ffffff !important;
     color: #000000 !important;
     padding: 0 !important;
@@ -174,7 +178,12 @@ body,
     overflow: visible !important;
   }
 
-  .print-page-sheet svg,
+  .print-page-sheet svg {
+    height: auto !important;
+    max-width: 100% !important;
+    display: block !important;
+  }
+
   .score-sheet svg {
     width: 100% !important;
     height: auto !important;

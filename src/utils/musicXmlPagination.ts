@@ -272,12 +272,55 @@ function sanitizeChunkTiesForPart(partEl: Element): void {
   });
 }
 
+const PRINT_HOST_WIDTH_PX = 940;
+const PRINT_CONTENT_WIDTH_MM = 194; // A4 portrait (210mm) - 2 * 8mm @page margin
+const PAGE1_MAX_SVG_HEIGHT_MM = 247;
+const PAGE_N_MAX_SVG_HEIGHT_MM = 264;
+const PAGE_PACK_SAFETY_MM = 0;
+const PAGE_VERTICAL_PAD_MM = 2.5;
+
+export interface MeasureRangeSpec {
+  startIdx: number;
+  endIdx: number;
+  systemBreakOffsets?: number[];
+}
+
+interface MeasuredSystemRange {
+  startIdx: number;
+  endIdx: number;
+  topMm: number;
+  bottomMm: number;
+}
+
+interface MeasureSliceContext {
+  srcDoc: Document;
+  partMeasures: Element[][];
+  totalMeasures: number;
+  attrStatesBefore: PartAttrState[][];
+}
+
+function configurePrintOsmdRules(osmd: OpenSheetMusicDisplay): void {
+  const rules = osmd.EngravingRules;
+  rules.PageTopMargin = 0.8;
+  rules.PageTopMarginNarrow = 0.8;
+  rules.PageBottomMargin = 0.8;
+  rules.PageLeftMargin = 2.0;
+  rules.PageRightMargin = 1.2;
+  rules.MinimumDistanceBetweenSystems = 3.0;
+  rules.MinSkyBottomDistBetweenSystems = 1.8;
+}
+
 function normalizeChunkMeasureBreaks(
   doc: Document,
   measures: Element[],
-  insertSystemBreak: boolean
+  systemBreakOffsets?: number[]
 ): void {
   const ns = doc.documentElement?.namespaceURI || null;
+  const breakSet =
+    systemBreakOffsets && systemBreakOffsets.length > 0
+      ? new Set(systemBreakOffsets.filter((offset) => offset > 0 && offset < measures.length))
+      : null;
+
   for (let i = 0; i < measures.length; i++) {
     const m = measures[i];
     const printEls = Array.from(m.children).filter(
@@ -290,8 +333,7 @@ function normalizeChunkMeasureBreaks(
         p.remove();
       }
     }
-    // 2 measures on top grand-staff system + 2 measures on bottom grand-staff system
-    if (insertSystemBreak && i === 2 && measures.length >= 3) {
+    if (breakSet && breakSet.has(i)) {
       const printEl = ns ? doc.createElementNS(ns, "print") : doc.createElement("print");
       printEl.setAttribute("new-system", "yes");
       m.insertBefore(printEl, m.firstChild);
@@ -299,110 +341,329 @@ function normalizeChunkMeasureBreaks(
   }
 }
 
+function serializeXmlDoc(doc: Document, serializer: XMLSerializer): string {
+  const rawSerialized = serializer.serializeToString(doc);
+  return rawSerialized.trimStart().startsWith("<?xml")
+    ? rawSerialized
+    : `<?xml version="1.0" encoding="UTF-8"?>\n${rawSerialized}`;
+}
+
+function prepareMeasureSliceContext(musicxml: string): MeasureSliceContext | null {
+  const parser = new DOMParser();
+  const srcDoc = parser.parseFromString(musicxml, "application/xml");
+  if (srcDoc.querySelector("parsererror")) {
+    return null;
+  }
+
+  const srcRoot = srcDoc.documentElement;
+  if (!srcRoot || srcRoot.tagName.toLowerCase() !== "score-partwise") {
+    return null;
+  }
+
+  const srcParts = Array.from(srcRoot.children).filter(
+    (el) => el.tagName.toLowerCase() === "part"
+  );
+  if (srcParts.length === 0) {
+    return null;
+  }
+
+  const partMeasures = srcParts.map((p) =>
+    Array.from(p.children).filter((el) => el.tagName.toLowerCase() === "measure")
+  );
+  const totalMeasures = Math.max(...partMeasures.map((ms) => ms.length), 0);
+  if (totalMeasures === 0) {
+    return null;
+  }
+
+  const attrStatesBefore: PartAttrState[][] = srcParts.map((_, pIdx) => {
+    const states: PartAttrState[] = [];
+    const running: PartAttrState = { clefs: new Map() };
+    const ms = partMeasures[pIdx] || [];
+    for (let mIdx = 0; mIdx < totalMeasures; mIdx++) {
+      states.push(cloneAttrState(running));
+      if (ms[mIdx]) {
+        updateAttrStateFromMeasure(running, ms[mIdx]);
+      }
+    }
+    return states;
+  });
+
+  return {
+    srcDoc,
+    partMeasures,
+    totalMeasures,
+    attrStatesBefore,
+  };
+}
+
+function sliceChunkFromContext(
+  ctx: MeasureSliceContext,
+  range: MeasureRangeSpec,
+  pageNumber: number,
+  totalPages: number,
+  serializer: XMLSerializer
+): MusicXmlPageChunk {
+  const startIdx = Math.max(0, Math.min(ctx.totalMeasures - 1, range.startIdx));
+  const endIdx = Math.max(startIdx + 1, Math.min(ctx.totalMeasures, range.endIdx));
+
+  const chunkDoc = ctx.srcDoc.cloneNode(true) as Document;
+  const chunkRoot = chunkDoc.documentElement;
+  const chunkParts = Array.from(chunkRoot.children).filter(
+    (el) => el.tagName.toLowerCase() === "part"
+  );
+
+  for (let pIdx = 0; pIdx < chunkParts.length; pIdx++) {
+    const chunkPart = chunkParts[pIdx];
+    const srcMs = ctx.partMeasures[pIdx] || [];
+    const preState = cloneAttrState(
+      ctx.attrStatesBefore[pIdx][startIdx] || { clefs: new Map() }
+    );
+
+    while (chunkPart.firstChild) {
+      chunkPart.removeChild(chunkPart.firstChild);
+    }
+
+    const sliceMeasures: Element[] = [];
+    for (let mIdx = startIdx; mIdx < endIdx; mIdx++) {
+      const origM = srcMs[mIdx];
+      if (!origM) continue;
+      sliceMeasures.push(chunkDoc.importNode(origM, true));
+    }
+
+    if (sliceMeasures.length > 0) {
+      normalizeChunkMeasureBreaks(
+        chunkDoc,
+        sliceMeasures,
+        pIdx === 0 ? range.systemBreakOffsets : undefined
+      );
+      injectActiveAttributesIntoFirstMeasure(
+        chunkDoc,
+        sliceMeasures[0],
+        preState,
+        startIdx > 0
+      );
+      for (const sm of sliceMeasures) {
+        chunkPart.appendChild(sm);
+      }
+      sanitizeChunkTiesForPart(chunkPart);
+    }
+  }
+
+  const firstMs = ctx.partMeasures[0] || [];
+  const firstM = firstMs[startIdx];
+  const lastM = firstMs[Math.max(startIdx, endIdx - 1)];
+  const startMeasureNum = Number(firstM?.getAttribute("number")) || startIdx + 1;
+  const endMeasureNum = Number(lastM?.getAttribute("number")) || endIdx;
+
+  return {
+    xml: serializeXmlDoc(chunkDoc, serializer),
+    startMeasure: startMeasureNum,
+    endMeasure: endMeasureNum,
+    pageNumber,
+    totalPages,
+  };
+}
+
+export function splitMusicXmlIntoMeasureRanges(
+  musicxml: string,
+  ranges: MeasureRangeSpec[]
+): MusicXmlPageChunk[] {
+  try {
+    const ctx = prepareMeasureSliceContext(musicxml);
+    if (!ctx || ranges.length === 0) {
+      return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
+    }
+    const serializer = new XMLSerializer();
+    return ranges.map((r, idx) =>
+      sliceChunkFromContext(ctx, r, idx + 1, ranges.length, serializer)
+    );
+  } catch (err) {
+    console.warn("splitMusicXmlIntoMeasureRanges fallback:", err);
+    return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
+  }
+}
+
 export function splitMusicXmlIntoPageChunks(
   musicxml: string,
-  measuresPerPage = 4
+  measuresPerPage = 16
 ): MusicXmlPageChunk[] {
-  const safePerPage = Math.max(1, measuresPerPage);
   try {
-    const parser = new DOMParser();
-    const srcDoc = parser.parseFromString(musicxml, "application/xml");
-    if (srcDoc.querySelector("parsererror")) {
+    const ctx = prepareMeasureSliceContext(musicxml);
+    if (!ctx) {
       return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
     }
 
-    const srcRoot = srcDoc.documentElement;
-    if (!srcRoot || srcRoot.tagName.toLowerCase() !== "score-partwise") {
-      return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
-    }
-
-    const srcParts = Array.from(srcRoot.children).filter(
-      (el) => el.tagName.toLowerCase() === "part"
-    );
-    if (srcParts.length === 0) {
-      return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
-    }
-
-    const partMeasures = srcParts.map((p) =>
-      Array.from(p.children).filter((el) => el.tagName.toLowerCase() === "measure")
-    );
-    const totalMeasures = Math.max(...partMeasures.map((ms) => ms.length), 0);
-    if (totalMeasures === 0) {
-      return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
-    }
-
-    const totalPages = Math.max(1, Math.ceil(totalMeasures / safePerPage));
-    const attrStates: PartAttrState[] = srcParts.map(() => ({ clefs: new Map() }));
-    const serializer = new XMLSerializer();
-    const chunks: MusicXmlPageChunk[] = [];
-
+    const safePerPage = Math.max(1, measuresPerPage);
+    const totalPages = Math.max(1, Math.ceil(ctx.totalMeasures / safePerPage));
+    const ranges: MeasureRangeSpec[] = [];
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
       const startIdx = pageIdx * safePerPage;
-      const endIdx = Math.min(totalMeasures, startIdx + safePerPage);
-
-      const chunkDoc = srcDoc.cloneNode(true) as Document;
-      const chunkRoot = chunkDoc.documentElement;
-      const chunkParts = Array.from(chunkRoot.children).filter(
-        (el) => el.tagName.toLowerCase() === "part"
-      );
-
-      for (let pIdx = 0; pIdx < chunkParts.length; pIdx++) {
-        const chunkPart = chunkParts[pIdx];
-        const srcMs = partMeasures[pIdx] || [];
-        const preState = cloneAttrState(attrStates[pIdx]);
-
-        // Clear all existing children inside this part clone
-        while (chunkPart.firstChild) {
-          chunkPart.removeChild(chunkPart.firstChild);
-        }
-
-        const sliceMeasures: Element[] = [];
-        for (let mIdx = startIdx; mIdx < endIdx; mIdx++) {
-          const origM = srcMs[mIdx];
-          if (!origM) continue;
-          const mClone = chunkDoc.importNode(origM, true);
-          updateAttrStateFromMeasure(attrStates[pIdx], origM);
-          sliceMeasures.push(mClone);
-        }
-
-        if (sliceMeasures.length > 0) {
-          normalizeChunkMeasureBreaks(chunkDoc, sliceMeasures, pIdx === 0);
-          injectActiveAttributesIntoFirstMeasure(
-            chunkDoc,
-            sliceMeasures[0],
-            preState,
-            startIdx > 0
-          );
-          for (const sm of sliceMeasures) {
-            chunkPart.appendChild(sm);
-          }
-          sanitizeChunkTiesForPart(chunkPart);
-        }
-      }
-
-      const firstMs = partMeasures[0] || [];
-      const firstM = firstMs[startIdx];
-      const lastM = firstMs[Math.max(startIdx, endIdx - 1)];
-      const startMeasureNum = Number(firstM?.getAttribute("number")) || startIdx + 1;
-      const endMeasureNum = Number(lastM?.getAttribute("number")) || endIdx;
-      const rawSerialized = serializer.serializeToString(chunkDoc);
-      const chunkXml = rawSerialized.trimStart().startsWith("<?xml")
-        ? rawSerialized
-        : `<?xml version="1.0" encoding="UTF-8"?>\n${rawSerialized}`;
-
-      chunks.push({
-        xml: chunkXml,
-        startMeasure: startMeasureNum,
-        endMeasure: endMeasureNum,
-        pageNumber: pageIdx + 1,
-        totalPages,
-      });
+      const endIdx = Math.min(ctx.totalMeasures, startIdx + safePerPage);
+      ranges.push({ startIdx, endIdx });
     }
-
-    return chunks;
+    const serializer = new XMLSerializer();
+    return ranges.map((r, idx) =>
+      sliceChunkFromContext(ctx, r, idx + 1, ranges.length, serializer)
+    );
   } catch (err) {
     console.warn("splitMusicXmlIntoPageChunks fallback:", err);
     return [{ xml: musicxml, startMeasure: 1, endMeasure: 1, pageNumber: 1, totalPages: 1 }];
+  }
+}
+
+function buildPrintMeasureRangeSpec(group: MeasuredSystemRange[]): MeasureRangeSpec {
+  const startIdx = group[0].startIdx;
+  const endIdx = group[group.length - 1].endIdx;
+  const systemBreakOffsets = group
+    .slice(1)
+    .map((sys) => sys.startIdx - startIdx)
+    .filter((offset) => offset > 0);
+  return { startIdx, endIdx, systemBreakOffsets };
+}
+
+function createOffscreenOsmdHost(widthPx: number): HTMLDivElement {
+  const host = document.createElement("div");
+  host.style.position = "fixed";
+  host.style.left = "-99999px";
+  host.style.top = "0";
+  host.style.width = `${widthPx}px`;
+  host.style.background = "#FFFFFF";
+  host.style.color = "#000000";
+  host.style.opacity = "0";
+  host.style.pointerEvents = "none";
+  document.body.appendChild(host);
+  return host;
+}
+
+async function packScoreSystemsForA4(
+  ctx: MeasureSliceContext,
+  serializer: XMLSerializer
+): Promise<MeasuredSystemRange[][]> {
+  const fallback: MeasuredSystemRange[][] = [
+    [{ startIdx: 0, endIdx: ctx.totalMeasures, topMm: 0, bottomMm: 60 }],
+  ];
+  const fullDoc = ctx.srcDoc.cloneNode(true) as Document;
+  const fullParts = Array.from(fullDoc.documentElement.children).filter(
+    (el) => el.tagName.toLowerCase() === "part"
+  );
+  for (const part of fullParts) {
+    const ms = Array.from(part.children).filter(
+      (el) => el.tagName.toLowerCase() === "measure"
+    );
+    normalizeChunkMeasureBreaks(fullDoc, ms);
+  }
+  const normalizedXml = serializeXmlDoc(fullDoc, serializer);
+
+  const measureHost = createOffscreenOsmdHost(PRINT_HOST_WIDTH_PX);
+  try {
+    const measureOsmd = new OpenSheetMusicDisplay(measureHost, {
+      autoResize: false,
+      backend: "svg",
+      drawTitle: false,
+      drawSubtitle: false,
+      drawComposer: false,
+      drawPartNames: false,
+      drawCredits: false,
+      drawingParameters: "default",
+      newSystemFromXML: false,
+      pageFormat: "Endless",
+    });
+    await measureOsmd.load(normalizedXml);
+    configurePrintOsmdRules(measureOsmd);
+    measureOsmd.Zoom = 1.0;
+    measureOsmd.render();
+
+    const firstPage = measureOsmd.GraphicSheet?.MusicPages?.[0];
+    const musicSystems = firstPage?.MusicSystems || [];
+    const sourceMeasures = measureOsmd.Sheet?.SourceMeasures || [];
+    if (musicSystems.length === 0 || sourceMeasures.length === 0) {
+      return fallback;
+    }
+
+    const svg = measureHost.querySelector("svg");
+    const vb = svg?.viewBox?.baseVal;
+    const svgBaseW =
+      (vb && vb.width > 0
+        ? vb.width
+        : Number.parseFloat(svg?.getAttribute("width") || "0")) || PRINT_HOST_WIDTH_PX;
+    const pageWidthUnits = firstPage?.PositionAndShape?.Size?.width || 0;
+    const mmPerOsmdUnit =
+      pageWidthUnits > 0
+        ? PRINT_CONTENT_WIDTH_MM / pageWidthUnits
+        : (10 * PRINT_CONTENT_WIDTH_MM) / svgBaseW;
+
+    const smIndexMap = new Map<unknown, number>();
+    sourceMeasures.forEach((sm, idx) => smIndexMap.set(sm, idx));
+
+    const measuredSystems: MeasuredSystemRange[] = [];
+    let cursorIdx = 0;
+
+    for (const sys of musicSystems) {
+      if (cursorIdx >= ctx.totalMeasures) break;
+      const gms = (sys.GraphicalMeasures || [])
+        .flat()
+        .filter((gm) => gm && !gm.IsExtraGraphicalMeasure && gm.parentSourceMeasure);
+
+      let maxIdx = -1;
+      for (const gm of gms) {
+        const mappedIdx = smIndexMap.get(gm.parentSourceMeasure);
+        if (typeof mappedIdx === "number" && mappedIdx > maxIdx) {
+          maxIdx = mappedIdx;
+        }
+      }
+
+      const endIdx =
+        maxIdx >= cursorIdx
+          ? Math.min(ctx.totalMeasures, maxIdx + 1)
+          : Math.min(ctx.totalMeasures, cursorIdx + 1);
+      const ps = sys.PositionAndShape;
+      const topMm = (ps.AbsolutePosition.y + ps.BorderTop) * mmPerOsmdUnit;
+      const bottomMm = (ps.AbsolutePosition.y + ps.BorderBottom) * mmPerOsmdUnit;
+
+      measuredSystems.push({
+        startIdx: cursorIdx,
+        endIdx,
+        topMm,
+        bottomMm: Math.max(topMm + 12, bottomMm),
+      });
+      cursorIdx = endIdx;
+    }
+
+    if (measuredSystems.length === 0) {
+      return fallback;
+    }
+    if (cursorIdx < ctx.totalMeasures) {
+      measuredSystems[measuredSystems.length - 1].endIdx = ctx.totalMeasures;
+    }
+
+    const pageGroups: MeasuredSystemRange[][] = [];
+    let currentGroup: MeasuredSystemRange[] = [];
+
+    for (const sys of measuredSystems) {
+      const targetMaxMm =
+        (pageGroups.length === 0 ? PAGE1_MAX_SVG_HEIGHT_MM : PAGE_N_MAX_SVG_HEIGHT_MM) -
+        PAGE_PACK_SAFETY_MM;
+      if (currentGroup.length > 0) {
+        const projectedHeightMm =
+          sys.bottomMm - currentGroup[0].topMm + PAGE_VERTICAL_PAD_MM;
+        if (projectedHeightMm > targetMaxMm) {
+          pageGroups.push(currentGroup);
+          currentGroup = [sys];
+          continue;
+        }
+      }
+      currentGroup.push(sys);
+    }
+
+    if (currentGroup.length > 0) {
+      pageGroups.push(currentGroup);
+    }
+    return pageGroups.length > 0 ? pageGroups : fallback;
+  } catch (err) {
+    console.warn("packScoreSystemsForA4 fallback:", err);
+    return fallback;
+  } finally {
+    measureHost.remove();
   }
 }
 
@@ -436,22 +697,35 @@ export async function preparePaginatedPrintRoot(
   };
 
   printRoot.innerHTML = "";
-  const chunks = splitMusicXmlIntoPageChunks(params.musicxmlContent, 4);
+  const ctx = prepareMeasureSliceContext(params.musicxmlContent);
+  const serializer = new XMLSerializer();
+  const pageGroups = ctx
+    ? await packScoreSystemsForA4(ctx, serializer)
+    : null;
+  const fallbackChunks = pageGroups
+    ? null
+    : splitMusicXmlIntoPageChunks(params.musicxmlContent, 16);
+
   const reviewQueues = buildMeasurePitchQueues(params.notesMetadata);
   const consumedCounts = new Map<string, number>();
+  const footerPageSpans: HTMLSpanElement[] = [];
 
-  for (let idx = 0; idx < chunks.length; idx++) {
-    const chunk = chunks[idx];
-    const tempHost = document.createElement("div");
-    tempHost.style.position = "fixed";
-    tempHost.style.left = "-99999px";
-    tempHost.style.top = "0";
-    tempHost.style.width = "718px";
-    tempHost.style.background = "#FFFFFF";
-    tempHost.style.color = "#000000";
-    tempHost.style.opacity = "0";
-    tempHost.style.pointerEvents = "none";
-    document.body.appendChild(tempHost);
+  const totalPageSlots = () =>
+    pageGroups ? pageGroups.length : fallbackChunks ? fallbackChunks.length : 1;
+
+  for (let idx = 0; idx < totalPageSlots(); idx++) {
+    const chunk =
+      ctx && pageGroups
+        ? sliceChunkFromContext(
+            ctx,
+            buildPrintMeasureRangeSpec(pageGroups[idx]),
+            idx + 1,
+            pageGroups.length,
+            serializer
+          )
+        : fallbackChunks![idx];
+
+    const tempHost = createOffscreenOsmdHost(PRINT_HOST_WIDTH_PX);
 
     try {
       const chunkOsmd = new OpenSheetMusicDisplay(tempHost, {
@@ -467,14 +741,56 @@ export async function preparePaginatedPrintRoot(
         pageFormat: "Endless",
       });
       await chunkOsmd.load(chunk.xml);
+      configurePrintOsmdRules(chunkOsmd);
       chunkOsmd.Zoom = 1.0;
       chunkOsmd.render();
+
+      const maxSvgHeightMm =
+        idx === 0 ? PAGE1_MAX_SVG_HEIGHT_MM : PAGE_N_MAX_SVG_HEIGHT_MM;
+      const svgs = Array.from(tempHost.querySelectorAll("svg"));
+      const svgMetrics = svgs.map((svg) => {
+        const vb = svg.viewBox?.baseVal;
+        const attrW = Number.parseFloat(svg.getAttribute("width") || "0");
+        const attrH = Number.parseFloat(svg.getAttribute("height") || "0");
+        const baseW = (vb && vb.width > 0 ? vb.width : attrW) || PRINT_HOST_WIDTH_PX;
+        const baseH = (vb && vb.height > 0 ? vb.height : attrH) || 560;
+        return {
+          svg,
+          baseW,
+          baseH,
+          fullWidthHeightMm: (baseH / baseW) * PRINT_CONTENT_WIDTH_MM,
+        };
+      });
+      const totalFullWidthHeightMm = svgMetrics.reduce(
+        (acc, item) => acc + item.fullWidthHeightMm,
+        0
+      );
+
+      // Re-flow trailing system to next page if re-rendering with leading clef/key pushes height > 6% over A4 limit
+      if (
+        pageGroups &&
+        pageGroups[idx].length > 1 &&
+        totalFullWidthHeightMm > maxSvgHeightMm * 1.06
+      ) {
+        const overflowSys = pageGroups[idx].pop()!;
+        if (idx + 1 < pageGroups.length) {
+          pageGroups[idx + 1].unshift(overflowSys);
+        } else {
+          pageGroups.push([overflowSys]);
+        }
+        idx--;
+        continue;
+      }
 
       const mList = chunkOsmd.GraphicSheet?.MeasureList || [];
       for (let mIdx = 0; mIdx < mList.length; mIdx++) {
         const staves = mList[mIdx];
         if (!staves || staves.length === 0) continue;
-        const mNumber = chunk.startMeasure + mIdx;
+        const validMeasure = staves.find(Boolean);
+        const mNumber =
+          (validMeasure && validMeasure.MeasureNumber > 0
+            ? validMeasure.MeasureNumber
+            : chunk.startMeasure + mIdx);
         for (let sIdx = 0; sIdx < staves.length; sIdx++) {
           const gMeasure = staves[sIdx];
           if (!gMeasure) continue;
@@ -541,35 +857,28 @@ export async function preparePaginatedPrintRoot(
       const pageBody = document.createElement("div");
       pageBody.style.width = "100%";
 
-      // Guard against tall vertical chords overflowing onto a second A4 page
-      const maxSvgHeightMm = idx === 0 ? 236 : 254;
-      tempHost.querySelectorAll("svg").forEach((svg) => {
-        const vb = svg.viewBox?.baseVal;
-        const attrW = Number.parseFloat(svg.getAttribute("width") || "0");
-        const attrH = Number.parseFloat(svg.getAttribute("height") || "0");
-        const baseW = (vb && vb.width > 0 ? vb.width : attrW) || 718;
-        const baseH = (vb && vb.height > 0 ? vb.height : attrH) || 560;
+      const widthPct =
+        totalFullWidthHeightMm > maxSvgHeightMm
+          ? Math.max(60, (maxSvgHeightMm / totalFullWidthHeightMm) * 100)
+          : 100;
+
+      for (const { svg, baseW, baseH } of svgMetrics) {
         svg.setAttribute("viewBox", `0 0 ${baseW} ${baseH}`);
         svg.removeAttribute("width");
         svg.removeAttribute("height");
-
-        const fullWidthHeightMm = (baseH / baseW) * 190;
-        const widthPct =
-          fullWidthHeightMm > maxSvgHeightMm
-            ? Math.max(55, (maxSvgHeightMm / fullWidthHeightMm) * 100)
-            : 100;
         svg.style.width = `${widthPct.toFixed(2)}%`;
         svg.style.height = "auto";
         svg.style.maxWidth = "100%";
         svg.style.margin = widthPct < 100 ? "0 auto" : "0";
         svg.style.display = "block";
         pageBody.appendChild(svg);
-      });
+      }
 
       pageWrapper.appendChild(pageBody);
 
       const footer = document.createElement("div");
-      footer.style.marginTop = "8px";
+      footer.style.marginTop = "auto";
+      footer.style.paddingTop = "6px";
       footer.style.display = "flex";
       footer.style.justifyContent = "space-between";
       footer.style.fontSize = "10px";
@@ -577,7 +886,7 @@ export async function preparePaginatedPrintRoot(
       const leftRange = document.createElement("span");
       leftRange.textContent = `第 ${chunk.startMeasure}–${chunk.endMeasure} 小节`;
       const rightPage = document.createElement("span");
-      rightPage.textContent = `${chunk.pageNumber} / ${chunk.totalPages}`;
+      footerPageSpans.push(rightPage);
       footer.appendChild(leftRange);
       footer.appendChild(rightPage);
       pageWrapper.appendChild(footer);
@@ -587,6 +896,11 @@ export async function preparePaginatedPrintRoot(
       tempHost.remove();
     }
   }
+
+  const finalTotalPages = footerPageSpans.length || 1;
+  footerPageSpans.forEach((span, i) => {
+    span.textContent = `${i + 1} / ${finalTotalPages}`;
+  });
 
   document.documentElement.classList.add("p2s-has-print-pages");
   return cleanup;
