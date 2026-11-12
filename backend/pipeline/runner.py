@@ -46,18 +46,25 @@ def _apply_patches_to_notes(
             if patch.get("hand") in {"left", "right"}:
                 n["hand"] = patch["hand"]
                 n["needs_review"] = False
+                n["user_edited"] = True
             if isinstance(patch.get("midi_offset"), (int, float)):
                 n["midi"] = max(21, min(108, int(n["midi"]) + int(patch["midi_offset"])))
                 n["needs_review"] = False
+                n["user_edited"] = True
             if patch.get("deleted") is True:
                 n["deleted"] = True
                 n["needs_review"] = False
+                n["user_edited"] = True
             elif patch.get("deleted") is False:
                 n["deleted"] = False
+                n["user_edited"] = True
             if patch.get("keep_grace") is True:
+                n["keep_grace"] = True
                 n["needs_review"] = False
+                n["user_edited"] = True
             if patch.get("accept_review") is True:
                 n["needs_review"] = False
+                n["user_edited"] = True
         patched.append(n)
     return patched
 
@@ -222,6 +229,7 @@ def requantize_from_state(
         local_beat_period_fn=local_beat_period,
         quantize_grid=quantize_grid,
         enable_pedal_clean=enable_pedal_clean,
+        preserved_ids=set(patches_by_id.keys()),
     )
     split_notes = split_hands(cleaned_notes)
     patched_notes = _apply_patches_to_notes(split_notes, patches_by_id)

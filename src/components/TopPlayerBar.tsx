@@ -1,14 +1,16 @@
 import React from "react";
 import {
   Download,
+  FileMusic,
   Moon,
   Pause,
+  Piano,
   Play,
   Plus,
   SkipBack,
   Sun,
 } from "lucide-react";
-import type { ListeningChannel } from "../types/api";
+import type { ListeningChannel, WorkbenchViewMode } from "../types/api";
 import type { WorkspaceTrackItem } from "./WorkspaceSidebar";
 
 interface TopPlayerBarProps {
@@ -25,6 +27,8 @@ interface TopPlayerBarProps {
   currentSec: number;
   channel: ListeningChannel;
   onChangeChannel: (ch: ListeningChannel) => void;
+  viewMode: WorkbenchViewMode;
+  onChangeViewMode: (mode: WorkbenchViewMode) => void;
   isDark: boolean;
   onToggleTheme: () => void;
   onOpenExport: () => void;
@@ -54,6 +58,8 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
   currentSec,
   channel,
   onChangeChannel,
+  viewMode,
+  onChangeViewMode,
   isDark,
   onToggleTheme,
   onOpenExport,
@@ -63,6 +69,10 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
     { id: "audio_only", label: "原曲" },
     { id: "both", label: "原曲 + 五线谱同听" },
     { id: "score_only", label: "五线谱" },
+  ];
+  const viewModeOptions: { id: WorkbenchViewMode; label: string; icon: React.ReactNode }[] = [
+    { id: "sheet", label: "五线谱", icon: <FileMusic className="w-3.5 h-3.5" /> },
+    { id: "waterfall", label: "MIDI 瀑布流", icon: <Piano className="w-3.5 h-3.5" /> },
   ];
 
   return (
@@ -192,8 +202,40 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
         </div>
       </div>
 
-      {/* Right: Theme & Export */}
+      {/* Right: View Mode, Theme & Export */}
       <div className="flex items-center gap-2 shrink-0">
+        {hasScore && (
+          <div
+            data-testid="view-mode-switcher"
+            className="h-8 p-0.5 rounded-lg border flex items-center gap-0.5"
+            style={{
+              backgroundColor: "var(--bg-workbench)",
+              borderColor: "var(--border-subtle)",
+            }}
+          >
+            {viewModeOptions.map((opt) => {
+              const active = viewMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`view-mode-${opt.id}`}
+                  onClick={() => onChangeViewMode(opt.id)}
+                  className="h-6 px-2.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition"
+                  style={{
+                    backgroundColor: active ? "var(--bg-paper)" : "transparent",
+                    color: active ? "var(--ink-primary)" : "var(--ink-muted)",
+                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
+                  }}
+                >
+                  {opt.icon}
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onToggleTheme}

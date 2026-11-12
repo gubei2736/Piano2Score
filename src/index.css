@@ -140,6 +140,7 @@ body,
     display: none !important;
   }
 
+  html.p2s-has-print-pages #root,
   html.p2s-has-print-pages .screen-score-sheet {
     display: none !important;
   }

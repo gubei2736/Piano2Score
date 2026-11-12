@@ -50,21 +50,45 @@ def parse_key_string(key_str: str) -> key.Key:
 
 
 def estimate_key_signature(notes: list[dict[str, Any]]) -> str:
-    """Estimate global key signature via Krumhansl-Schmuckler on duration-weighted notes."""
+    """Estimate global key signature via weighted Krumhansl-Schmuckler with diatonic fit tie-break."""
     active = [n for n in notes if not n.get("deleted", False)]
     if not active:
         return "C Major"
     s = stream.Stream()
+    pc_weights: dict[int, float] = defaultdict(float)
     for item in active:
-        n_obj = note.Note(int(item["midi"]))
+        midi_val = int(item["midi"])
         raw_dur = item.get("duration_ql")
         dur = max(0.25, 0.5 if raw_dur is None else float(raw_dur))
-        n_obj.duration = music21.duration.Duration(dur)
+        raw_vel = item.get("velocity")
+        vel = 64 if raw_vel is None else int(raw_vel)
+        vel_weight = max(0.4, min(1.4, 0.6 + 0.8 * (vel / 100.0)))
+        bass_weight = 1.25 if midi_val < 55 else 1.0
+        weighted_dur = round(max(0.25, dur * vel_weight * bass_weight), 3)
+        pc_weights[midi_val % 12] += weighted_dur
+        n_obj = note.Note(midi_val)
+        n_obj.duration = music21.duration.Duration(weighted_dur)
         s.append(n_obj)
+    total_w = max(1e-6, sum(pc_weights.values()))
     try:
         estimated = s.analyze("key")
         if isinstance(estimated, key.Key):
-            return format_key_name(estimated)
+            top_corr = float(getattr(estimated, "correlationCoefficient", 0.0) or 0.0)
+            candidates = [estimated]
+            for alt in getattr(estimated, "alternateInterpretations", [])[:6]:
+                if isinstance(alt, key.Key):
+                    alt_corr = float(getattr(alt, "correlationCoefficient", 0.0) or 0.0)
+                    if top_corr - alt_corr <= 0.035:
+                        candidates.append(alt)
+
+            def _cand_score(cand: key.Key) -> tuple[float, float]:
+                d_pcs = set(_build_key_diatonic_map(cand).keys())
+                fit_ratio = sum(w for pc, w in pc_weights.items() if pc in d_pcs) / total_w
+                corr = float(getattr(cand, "correlationCoefficient", 0.0) or 0.0)
+                return (round(fit_ratio, 3), corr - 0.004 * abs(int(cand.sharps)))
+
+            best = max(candidates, key=_cand_score)
+            return format_key_name(best)
     except Exception:
         pass
     return "C Major"
@@ -106,10 +130,22 @@ def _build_key_diatonic_map(key_obj: key.Key) -> dict[int, tuple[str, int]]:
     return pc_map
 
 
+def _pitch_from_step_alter(midi_val: int, step: str, alter: int) -> pitch.Pitch:
+    m_int = max(21, min(108, int(midi_val)))
+    base_oct4 = _OCT4_MIDI_BY_STEP[step]
+    octave = int(round((m_int - alter - base_oct4) / 12.0)) + 4
+    p = pitch.Pitch()
+    p.step = step
+    p.octave = octave
+    p.accidental = pitch.Accidental(alter) if alter != 0 else None
+    return p
+
+
 def _spell_pitch_for_key(
     midi_val: int,
     key_obj: Optional[key.Key],
     diatonic_map: Optional[dict[int, tuple[str, int]]] = None,
+    spell_override: Optional[tuple[str, int]] = None,
 ) -> pitch.Pitch:
     """Spell a MIDI note to match key_obj without attaching redundant Acc('natural') on white keys.
 
@@ -119,8 +155,10 @@ def _spell_pitch_for_key(
     pitches with accidental=None for natural notes keeps MusicXML engraving clean.
     """
     m_int = max(21, min(108, int(midi_val)))
-    pc = m_int % 12
+    if spell_override is not None:
+        return _pitch_from_step_alter(m_int, spell_override[0], spell_override[1])
 
+    pc = m_int % 12
     if key_obj is not None:
         dmap = diatonic_map if diatonic_map is not None else _build_key_diatonic_map(key_obj)
         if pc in dmap:
@@ -136,13 +174,180 @@ def _spell_pitch_for_key(
         else:
             step, alter = _SHARP_CHROMATIC_BY_PC[pc]
 
-    base_oct4 = _OCT4_MIDI_BY_STEP[step]
-    octave = int(round((m_int - alter - base_oct4) / 12.0)) + 4
-    p = pitch.Pitch()
-    p.step = step
-    p.octave = octave
-    p.accidental = pitch.Accidental(alter) if alter != 0 else None
-    return p
+    return _pitch_from_step_alter(m_int, step, alter)
+
+
+def _prune_key_aware_chromatic_bleed(
+    active_notes: list[dict[str, Any]],
+    notes_metadata: list[dict[str, Any]],
+    diatonic_map: dict[int, tuple[str, int]],
+    grid_ql: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Suppress residual chromatic semitone bleed next to louder diatonic notes in the resolved key."""
+    if not active_notes:
+        return active_notes, notes_metadata
+
+    dropped: set[int] = set()
+    n_count = len(active_notes)
+    sim_ql_tol = max(0.25, grid_ql * 1.05)
+
+    for i in range(n_count):
+        c = active_notes[i]
+        if c.get("user_edited") or c.get("keep_grace") or c.get("velocity") is None:
+            continue
+        c_midi = int(c["midi"])
+        if (c_midi % 12) in diatonic_map:
+            continue
+
+        c_vel = int(c["velocity"])
+        c_on = float(c["t_on"])
+        c_dur_sec = max(0.0, float(c["t_off"]) - c_on)
+        c_qon = max(0.0, _snap_to_grid(float(c["onset_ql"]), grid_ql))
+
+        is_bleed = False
+        for j in range(n_count):
+            if i == j or j in dropped:
+                continue
+            d = active_notes[j]
+            d_midi = int(d["midi"])
+            if abs(d_midi - c_midi) != 1 or (d_midi % 12) not in diatonic_map:
+                continue
+
+            d_vel = 64 if d.get("velocity") is None else int(d["velocity"])
+            d_on = float(d["t_on"])
+            d_dur_sec = max(0.0, float(d["t_off"]) - d_on)
+            d_qon = max(0.0, _snap_to_grid(float(d["onset_ql"]), grid_ql))
+
+            # Case A: simultaneous semitone bleed quantized onto same chord/onset
+            if abs(c_qon - d_qon) <= sim_ql_tol and abs(c_on - d_on) <= 0.065:
+                if c_vel <= d_vel * 0.88 or (
+                    c_vel <= d_vel and c_vel < 72 and c_dur_sec < d_dur_sec * 0.72
+                ):
+                    is_bleed = True
+                    break
+
+            # Case B: ultra-short chromatic glitch immediately adjacent to a louder diatonic note
+            if c_dur_sec <= 0.085 and abs(c_on - d_on) <= 0.085 and c_vel <= d_vel * 0.72:
+                is_bleed = True
+                break
+
+        if is_bleed:
+            dropped.add(i)
+
+    if not dropped:
+        return active_notes, notes_metadata
+    kept_notes = [n for idx, n in enumerate(active_notes) if idx not in dropped]
+    kept_meta = [m for idx, m in enumerate(notes_metadata) if idx not in dropped]
+    return kept_notes, kept_meta
+
+
+def _compute_contextual_spellings(
+    active_notes: list[dict[str, Any]],
+    key_obj: key.Key,
+    diatonic_map: dict[int, tuple[str, int]],
+    bar_ql: float,
+    grid_ql: float,
+) -> dict[str, tuple[str, int]]:
+    """Choose enharmonic spellings (PS13-inspired) minimizing barwise step collisions and naturals."""
+    spellings: dict[str, tuple[str, int]] = {}
+    bar_groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+
+    for n in active_notes:
+        nid = str(n["id"])
+        hand = str(n.get("hand", "right"))
+        q_on = max(0.0, _snap_to_grid(float(n["onset_ql"]), grid_ql))
+        m_num = int(q_on // bar_ql) + 1
+        bar_groups[(hand, m_num)].append(
+            {
+                "id": nid,
+                "midi": int(n["midi"]),
+                "q_on": round(q_on, 6),
+            }
+        )
+
+    sharps_count = int(key_obj.sharps)
+
+    for group_notes in bar_groups.values():
+        # First lock all diatonic and natural white-key notes inside the measure
+        fixed_entries: list[tuple[int, float, str, int]] = []
+        chrom_notes: list[dict[str, Any]] = []
+        for entry in group_notes:
+            m_val = max(21, min(108, entry["midi"]))
+            pc = m_val % 12
+            if pc in diatonic_map:
+                step, alter = diatonic_map[pc]
+                spellings[entry["id"]] = (step, alter)
+                oct_val = _pitch_from_step_alter(m_val, step, alter).octave
+                fixed_entries.append((m_val, entry["q_on"], step, oct_val))
+            elif pc in _WHITE_STEP_BY_PC:
+                step, alter = _WHITE_STEP_BY_PC[pc], 0
+                spellings[entry["id"]] = (step, alter)
+                oct_val = _pitch_from_step_alter(m_val, step, alter).octave
+                fixed_entries.append((m_val, entry["q_on"], step, oct_val))
+            else:
+                chrom_notes.append(entry)
+
+        # Score sharp vs flat candidate for each non-diatonic black-key note
+        for entry in chrom_notes:
+            m_val = max(21, min(108, entry["midi"]))
+            pc = m_val % 12
+            s_cand = _SHARP_CHROMATIC_BY_PC[pc]
+            f_cand = _FLAT_CHROMATIC_BY_PC[pc]
+
+            def _score_candidate(cand: tuple[str, int], is_flat: bool) -> float:
+                c_step, c_alter = cand
+                c_oct = _pitch_from_step_alter(m_val, c_step, c_alter).octave
+                sc = 0.0
+
+                # Penalize reusing the same letter as another MIDI pitch in the same bar/chord
+                seen_bar_oct: set[int] = set()
+                seen_other_oct: set[int] = set()
+                for o_midi, o_qon, o_step, o_oct in fixed_entries:
+                    if o_step != c_step or o_midi == m_val:
+                        continue
+                    if abs(o_qon - entry["q_on"]) <= 0.05:
+                        sc -= 6.0
+                    elif o_oct == c_oct:
+                        if o_midi not in seen_bar_oct:
+                            seen_bar_oct.add(o_midi)
+                            sc -= 3.5
+                    elif o_midi not in seen_other_oct:
+                        seen_other_oct.add(o_midi)
+                        sc -= 1.0
+
+                # Key-signature & classical tonal bias (e.g., C Major prefers Bb, Eb, F#, C#, G#)
+                if sharps_count <= -2:
+                    sc += 5.0 if is_flat else 0.0
+                elif sharps_count == -1:
+                    if pc == 6:
+                        sc += 1.0 if not is_flat else 0.0
+                    else:
+                        sc += 3.5 if is_flat else 0.0
+                elif sharps_count == 0:
+                    if pc == 6:
+                        sc += 4.0 if not is_flat else 0.0
+                    elif pc == 10:
+                        sc += 3.5 if is_flat else 0.0
+                    elif pc == 3:
+                        sc += 1.5 if is_flat else 0.0
+                    elif pc in (1, 8):
+                        sc += 1.5 if not is_flat else 0.0
+                elif sharps_count == 1:
+                    if pc == 10:
+                        sc += 1.5 if is_flat else 0.0
+                    else:
+                        sc += 2.5 if not is_flat else 0.0
+                else:
+                    sc += 4.5 if not is_flat else 0.0
+
+                return sc
+
+            best = f_cand if _score_candidate(f_cand, True) > _score_candidate(s_cand, False) else s_cand
+            spellings[entry["id"]] = best
+            b_oct = _pitch_from_step_alter(m_val, best[0], best[1]).octave
+            fixed_entries.append((m_val, entry["q_on"], best[0], b_oct))
+
+    return spellings
 
 
 def _make_note_or_chord(
@@ -151,9 +356,18 @@ def _make_note_or_chord(
     tie_type: Optional[str] = None,
     key_obj: Optional[key.Key] = None,
     diatonic_map: Optional[dict[int, tuple[str, int]]] = None,
+    spell_overrides: Optional[dict[int, tuple[str, int]]] = None,
 ) -> note.NotRest:
     unique_pitches = sorted(set(pitches))
-    spelled = [_spell_pitch_for_key(p, key_obj, diatonic_map) for p in unique_pitches]
+    spelled = [
+        _spell_pitch_for_key(
+            p,
+            key_obj,
+            diatonic_map,
+            spell_override=spell_overrides.get(p) if spell_overrides else None,
+        )
+        for p in unique_pitches
+    ]
     if len(spelled) == 1:
         el: note.NotRest = note.Note(spelled[0])
     else:
@@ -266,6 +480,11 @@ def _populate_hand_part(
     for idx, q_on in enumerate(sorted_onsets):
         group = by_onset[q_on]
         pitches = [int(g["midi"]) for g in group]
+        spell_overrides = {
+            int(g["midi"]): g["_spell_override"]
+            for g in group
+            if g.get("_spell_override") is not None
+        }
         # Representative duration for the chord at q_on
         raw_dur = max(g["_q_dur"] for g in group)
 
@@ -313,6 +532,7 @@ def _populate_hand_part(
                 tie_type=t_type,
                 key_obj=key_obj,
                 diatonic_map=diatonic_map,
+                spell_overrides=spell_overrides,
             )
             measures[m_num].insert(offset_in_m, el)
             spans_by_measure[m_num].append((offset_in_m, offset_in_m + seg_dur))
@@ -325,7 +545,14 @@ def _populate_hand_part(
         m_num = int(q_on // bar_ql) + 1
         if 1 <= m_num <= total_measures:
             offset_in_m = round(q_on - (m_num - 1) * bar_ql, 6)
-            gn = note.Note(_spell_pitch_for_key(int(g["midi"]), key_obj, diatonic_map))
+            gn = note.Note(
+                _spell_pitch_for_key(
+                    int(g["midi"]),
+                    key_obj,
+                    diatonic_map,
+                    spell_override=g.get("_spell_override"),
+                )
+            )
             gn.duration = music21.duration.Duration(0.5)
             gn = gn.getGrace()
             gn.duration.slash = True
@@ -561,6 +788,16 @@ def build_musicxml_and_metadata(
         resolved_key = estimate_key_signature(active_notes)
         key_obj = parse_key_string(resolved_key)
 
+    diatonic_map = _build_key_diatonic_map(key_obj)
+
+    # Prune residual key-aware semitone bleed before beginner reduction & spelling
+    active_notes, notes_metadata = _prune_key_aware_chromatic_bleed(
+        active_notes,
+        notes_metadata,
+        diatonic_map,
+        grid_ql,
+    )
+
     # Align displayed pitch spelling (e.g. Bb4 instead of A#4 in Eb Major) with resolved key
     if simplicity_mode == "simplified" and active_notes:
         active_notes, notes_metadata = _reduce_notes_for_beginners(
@@ -570,9 +807,22 @@ def build_musicxml_and_metadata(
             bar_ql,
         )
 
-    diatonic_map = _build_key_diatonic_map(key_obj)
+    spellings = _compute_contextual_spellings(
+        active_notes,
+        key_obj,
+        diatonic_map,
+        bar_ql,
+        grid_ql,
+    )
     for enr, meta in zip(active_notes, notes_metadata):
-        spelled_name = _spell_pitch_for_key(int(enr["midi"]), key_obj, diatonic_map).nameWithOctave.replace("-", "b")
+        sp = spellings.get(str(enr["id"]))
+        enr["_spell_override"] = sp
+        spelled_name = _spell_pitch_for_key(
+            int(enr["midi"]),
+            key_obj,
+            diatonic_map,
+            spell_override=sp,
+        ).nameWithOctave.replace("-", "b")
         enr["pitch"] = spelled_name
         meta["pitch"] = spelled_name
 

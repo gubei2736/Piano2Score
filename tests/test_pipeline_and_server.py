@@ -802,3 +802,114 @@ def test_simplified_mode_reduces_chords_and_dense_accompaniment() -> None:
     assert all(n["duration_ql"] == 2.0 for n in smp_lh)
     assert "<chord" not in smp_xml
     assert "<chord" in std_xml
+
+
+def test_spectral_bleed_pruning_and_contextual_pitch_spelling() -> None:
+    import re
+    from backend.pipeline.step5_to_xml import estimate_key_signature
+
+    beats = [i * 0.5 for i in range(16)]
+    time_map, bpm = build_time_map(beats, "4/4", beats[::4])
+    sec_to_ql, _, local_t_beat = build_time_map_functions(time_map)
+
+    # 1. Spectral semitone bleed (A#5 ghost vel=52 beside B5 vel=88) + A5 beat 2
+    # Must prune A#5 and overtone ghost B6 (vel=38) -> ZERO spurious # / natural accidentals.
+    raw_notes = [
+        {"id": "bleed_as", "midi": 82, "t_on": 0.004, "t_off": 0.14, "velocity": 52, "p_conf": None},
+        {"id": "real_b5", "midi": 83, "t_on": 0.0, "t_off": 0.45, "velocity": 88, "p_conf": None},
+        {"id": "overtone_b6", "midi": 95, "t_on": 0.005, "t_off": 0.09, "velocity": 38, "p_conf": None},
+        {"id": "real_a5", "midi": 81, "t_on": 0.50, "t_off": 0.95, "velocity": 84, "p_conf": None},
+        {"id": "real_d5", "midi": 74, "t_on": 0.50, "t_off": 0.95, "velocity": 78, "p_conf": None},
+    ]
+    cleaned = clean_and_detect_grace(raw_notes, sec_to_ql, local_t_beat, "1/16", True)
+    cleaned_ids = {n["id"] for n in cleaned}
+    assert "bleed_as" not in cleaned_ids
+    assert "overtone_b6" not in cleaned_ids
+    assert cleaned_ids == {"real_b5", "real_a5", "real_d5"}
+
+    for n in cleaned:
+        n["hand"] = "right"
+    xml_clean, _, _, _ = build_musicxml_and_metadata(
+        notes=cleaned,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert re.findall(r"<accidental>(.*?)</accidental>", xml_clean) == []
+
+    # 2. Step 5 key-aware bleed suppression respects user_edited=True override
+    residual = [
+        {"id": "res_bleed", "midi": 82, "t_on": 0.01, "t_off": 0.25, "t_sym_off": 0.25, "velocity": 68, "hand": "right", "p_conf": 0.7},
+        {"id": "main_b5", "midi": 83, "t_on": 0.0, "t_off": 0.48, "t_sym_off": 0.48, "velocity": 88, "hand": "right", "p_conf": 0.99},
+        {"id": "main_a5", "midi": 81, "t_on": 0.50, "t_off": 0.95, "t_sym_off": 0.95, "velocity": 86, "hand": "right", "p_conf": 0.99},
+    ]
+    xml_step5_pruned, _, meta_pruned, _ = build_musicxml_and_metadata(
+        notes=residual,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert [m["id"] for m in meta_pruned] == ["main_b5", "main_a5"]
+    assert re.findall(r"<accidental>(.*?)</accidental>", xml_step5_pruned) == []
+
+    kept_by_user = [dict(n) for n in residual]
+    kept_by_user[0]["user_edited"] = True
+    _, _, meta_kept, _ = build_musicxml_and_metadata(
+        notes=kept_by_user,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert any(m["id"] == "res_bleed" for m in meta_kept)
+
+    # 3. PS13 contextual enharmonic spelling in C Major avoids # + natural collisions:
+    # A4 -> Bb4 -> A4 spells Bb4 (flat only, zero natural), E5 -> D#5 -> E5 spells D#5 (sharp only, zero natural)
+    bb_notes = [
+        {"id": "m1", "midi": 69, "t_on": 0.0, "t_off": 0.45, "t_sym_off": 0.45, "hand": "right", "p_conf": 0.95},
+        {"id": "m2", "midi": 70, "t_on": 0.5, "t_off": 0.95, "t_sym_off": 0.95, "hand": "right", "p_conf": 0.95},
+        {"id": "m3", "midi": 69, "t_on": 1.0, "t_off": 1.45, "t_sym_off": 1.45, "hand": "right", "p_conf": 0.95},
+    ]
+    xml_bb, _, meta_bb, _ = build_musicxml_and_metadata(
+        notes=bb_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert [m["pitch"] for m in meta_bb] == ["A4", "Bb4", "A4"]
+    assert re.findall(r"<accidental>(.*?)</accidental>", xml_bb) == ["flat"]
+
+    elise_notes = [
+        {"id": "e1", "midi": 76, "t_on": 0.0, "t_off": 0.45, "t_sym_off": 0.45, "hand": "right", "p_conf": 0.95},
+        {"id": "e2", "midi": 75, "t_on": 0.5, "t_off": 0.95, "t_sym_off": 0.95, "hand": "right", "p_conf": 0.95},
+        {"id": "e3", "midi": 76, "t_on": 1.0, "t_off": 1.45, "t_sym_off": 1.45, "hand": "right", "p_conf": 0.95},
+    ]
+    xml_elise, _, meta_elise, _ = build_musicxml_and_metadata(
+        notes=elise_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="C Major",
+    )
+    assert [m["pitch"] for m in meta_elise] == ["E5", "D#5", "E5"]
+    assert re.findall(r"<accidental>(.*?)</accidental>", xml_elise) == ["sharp"]
+
+    # 4. Weighted Krumhansl-Schmuckler key estimation accurately identifies Eb Major & G Major
+    eb_triad_notes = [
+        {"midi": m, "duration_ql": 1.0, "velocity": 88}
+        for m in [51, 63, 65, 67, 68, 70, 72, 74, 75, 51, 58, 63]
+    ]
+    assert estimate_key_signature(eb_triad_notes) == "Eb Major"
+    g_major_notes = [
+        {"midi": m, "duration_ql": 1.0, "velocity": 86}
+        for m in [43, 67, 69, 71, 72, 74, 76, 78, 79, 55, 62, 67]
+    ]
+    assert estimate_key_signature(g_major_notes) == "G Major"

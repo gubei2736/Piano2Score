@@ -6,6 +6,8 @@ export type QuantizeGrid = "1/8" | "1/16" | "1/32";
 
 export type ReviewReason = "grace_candidate" | "hand_ambiguous" | "low_confidence";
 
+export type WorkbenchViewMode = "sheet" | "waterfall";
+
 export interface HealthResponse {
   status: "ok" | "degraded";
   device: string;

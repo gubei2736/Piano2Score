@@ -4,6 +4,7 @@ import { Check, FileAudio, FileMusic, FileText, Loader2, RotateCcw, Trash2, Uplo
 import * as Tone from "tone";
 import type WaveSurfer from "wavesurfer.js";
 import { AudioSyncStrip } from "./components/AudioSyncStrip";
+import { MidiWaterfallCanvas } from "./components/MidiWaterfallCanvas";
 import { QuickFixSidebar } from "./components/QuickFixSidebar";
 import { SheetCanvas } from "./components/SheetCanvas";
 import { TopPlayerBar } from "./components/TopPlayerBar";
@@ -26,7 +27,9 @@ import type {
   RequantizeRequest,
   RequantizeResponse,
   SimplicityMode,
+  WorkbenchViewMode,
 } from "./types/api";
+import { preparePaginatedPrintRoot } from "./utils/musicXmlPagination";
 import { computeSustainedAudioDurations, getMeasureSecRange, secToMeasureBeat } from "./utils/timeMap";
 
 type ViewStage = "import" | "transcribing" | "workbench";
@@ -139,6 +142,7 @@ export function App(): React.ReactElement {
   const [isRequantizing, setIsRequantizing] = useState<boolean>(false);
 
   // Playback state
+  const [viewMode, setViewMode] = useState<WorkbenchViewMode>("sheet");
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   const [currentSec, setCurrentSec] = useState<number>(0);
@@ -156,7 +160,6 @@ export function App(): React.ReactElement {
   const rafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
-  const preparePrintRef = useRef<(() => Promise<() => void>) | null>(null);
   const isPlayingRef = useRef<boolean>(false);
   isPlayingRef.current = isPlaying;
 
@@ -369,6 +372,26 @@ export function App(): React.ReactElement {
     }
     await ensureSamplerInstance();
   }, [ensureSamplerInstance]);
+
+  const getLivePlaybackSec = useCallback(() => {
+    if (activeTrack?.audioBlobUrl && wsRef.current) {
+      return wsRef.current.getCurrentTime();
+    }
+    return playheadSecRef.current;
+  }, [activeTrack?.audioBlobUrl]);
+
+  const handleAuditionMidi = useCallback(
+    (midi: number, durSec = 0.5) => {
+      void ensureToneReady().then(() => {
+        const noteName = Tone.Frequency(midi, "midi").toNote();
+        const activeVoice = samplerLoadedRef.current ? samplerRef.current : fallbackSynthRef.current;
+        if (activeVoice) {
+          activeVoice.triggerAttackRelease(noteName, durSec, Tone.now(), 0.78);
+        }
+      });
+    },
+    [ensureToneReady]
+  );
 
   // Trigger open-source Salamander Grand Piano samples between [prevSec, nextSec]
   const triggerScoreAudioWindow = useCallback(
@@ -1216,7 +1239,17 @@ export function App(): React.ReactElement {
     if (exportFormat === "pdf") {
       let cleanupPrint: (() => void) | undefined;
       try {
-        cleanupPrint = await preparePrintRef.current?.();
+        const isCompound = ["6/8", "9/8", "12/8"].includes(activeResult.detected_time_signature);
+        cleanupPrint = await preparePaginatedPrintRoot({
+          title: activeResult.title || activeResult.audio_filename || "Piano2Score",
+          composerSubtitle: activeTrack?.isDemo ? "Frédéric Chopin" : undefined,
+          detectedKey: activeResult.detected_key,
+          detectedTimeSignature: activeResult.detected_time_signature,
+          averageBpm: activeResult.average_bpm,
+          tempoUnitSymbol: isCompound ? "♩." : "♩",
+          musicxmlContent: activeResult.musicxml_content,
+          notesMetadata: activeResult.notes_metadata,
+        });
         await new Promise<void>((resolve) =>
           requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
         );
@@ -1358,6 +1391,8 @@ export function App(): React.ReactElement {
         currentSec={currentSec}
         channel={channel}
         onChangeChannel={handleChangeChannel}
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
         onOpenExport={() => setShowExportModal(true)}
@@ -1551,28 +1586,48 @@ export function App(): React.ReactElement {
           />
 
           <div className="print-flow flex-1 flex flex-col min-w-0 min-h-0">
-            <SheetCanvas
-              title={activeResult.title || activeResult.audio_filename || "Piano2Score"}
-              composerSubtitle={activeTrack?.isDemo ? "Frédéric Chopin" : undefined}
-              detectedKey={activeResult.detected_key}
-              detectedTimeSignature={activeResult.detected_time_signature}
-              averageBpm={activeResult.average_bpm}
-              musicxmlContent={activeResult.musicxml_content}
-              notesMetadata={activeResult.notes_metadata}
-              timeMap={activeResult.time_map}
-              currentSec={currentSec}
-              currentMeasure={activePosition.measure}
-              selectedNote={selectedNote}
-              onSelectNote={setSelectedNote}
-              onApplyPatch={(patch, msg) => applyRequantize({ note_patches: [patch] }, msg)}
-              toastMessage={toastMessage}
-              isDark={isDark}
-              forceLightPaper={forceLightPaper}
-              onTogglePaperTheme={() => setForceLightPaper((v) => !v)}
-              onRegisterPrintPrepare={(fn) => {
-                preparePrintRef.current = fn;
-              }}
-            />
+            {viewMode === "sheet" ? (
+              <SheetCanvas
+                title={activeResult.title || activeResult.audio_filename || "Piano2Score"}
+                composerSubtitle={activeTrack?.isDemo ? "Frédéric Chopin" : undefined}
+                detectedKey={activeResult.detected_key}
+                detectedTimeSignature={activeResult.detected_time_signature}
+                averageBpm={activeResult.average_bpm}
+                musicxmlContent={activeResult.musicxml_content}
+                notesMetadata={activeResult.notes_metadata}
+                timeMap={activeResult.time_map}
+                currentSec={currentSec}
+                currentMeasure={activePosition.measure}
+                selectedNote={selectedNote}
+                onSelectNote={setSelectedNote}
+                onApplyPatch={(patch, msg) => applyRequantize({ note_patches: [patch] }, msg)}
+                toastMessage={toastMessage}
+                isDark={isDark}
+                forceLightPaper={forceLightPaper}
+                onTogglePaperTheme={() => setForceLightPaper((v) => !v)}
+              />
+            ) : (
+              <MidiWaterfallCanvas
+                title={activeResult.title || activeResult.audio_filename || "Piano2Score"}
+                detectedKey={activeResult.detected_key}
+                detectedTimeSignature={activeResult.detected_time_signature}
+                averageBpm={activeResult.average_bpm}
+                notesMetadata={activeResult.notes_metadata}
+                timeMap={activeResult.time_map}
+                pedalIntervals={activeResult.pedal_intervals}
+                durationSec={effectiveDurationSec}
+                isPlaying={isPlaying}
+                selectedNote={selectedNote}
+                onSelectNote={setSelectedNote}
+                onApplyPatch={(patch, msg) => applyRequantize({ note_patches: [patch] }, msg)}
+                onSeekSec={handleSeekSec}
+                onAuditionMidi={handleAuditionMidi}
+                getLivePlaybackSec={getLivePlaybackSec}
+                currentSec={currentSec}
+                toastMessage={toastMessage}
+                isDark={isDark}
+              />
+            )}
 
             <AudioSyncStrip
               audioBlobUrl={activeTrack?.audioBlobUrl || null}

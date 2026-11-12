@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 GRID_STEP_QL = {
     "1/8": 0.5,
     "1/16": 0.25,
     "1/32": 0.125,
 }
+_HARMONIC_INTERVALS = {12, 19, 24}
 
 
 def quantize_deviation_ql(ql: float, grid_ql: float) -> float:
@@ -19,12 +20,111 @@ def quantize_deviation_ql(ql: float, grid_ql: float) -> float:
     return abs(ql - snapped)
 
 
+def _prune_spectral_ghosts(
+    notes: list[dict[str, Any]],
+    preserved_ids: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """Remove acoustic AMT spectral bleed (semitone bleed, overtone ghosts, near-unison echoes).
+
+    Inspired by peak-picking NMS and harmonic-overtone suppression in piano AMT post-processing.
+    Keeps intentional minor-2nd dyads and octave doublings when velocities/durations match.
+    """
+    keep_ids = preserved_ids or set()
+    n_count = len(notes)
+    if n_count == 0:
+        return notes
+
+    dropped: set[int] = set()
+
+    # Pass 1: ultra-weak transient debris (<55ms and velocity <34)
+    for idx, n in enumerate(notes):
+        if str(n["id"]) in keep_ids:
+            continue
+        dur = n["t_off"] - n["t_on"]
+        if dur < 0.055 and int(n["velocity"]) < 34:
+            dropped.add(idx)
+
+    # Pass 2: simultaneous semitone bleed, near-unison retrigger, and harmonic overtones
+    for i in range(n_count):
+        if i in dropped:
+            continue
+        a = notes[i]
+        a_dur = a["t_off"] - a["t_on"]
+        a_vel = int(a["velocity"])
+        for j in range(i + 1, n_count):
+            b = notes[j]
+            dt = b["t_on"] - a["t_on"]
+            if dt > 0.055:
+                break
+            if j in dropped:
+                continue
+
+            b_dur = b["t_off"] - b["t_on"]
+            b_vel = int(b["velocity"])
+            d_midi = b["midi"] - a["midi"]
+            abs_d = abs(d_midi)
+
+            # Near-unison mechanical double trigger (<55ms apart on same MIDI key)
+            if abs_d == 0:
+                if (a_vel, a_dur) >= (b_vel, b_dur):
+                    weaker_idx, weaker, stronger = j, b, a
+                    w_dur, w_vel, s_vel = b_dur, b_vel, a_vel
+                else:
+                    weaker_idx, weaker, stronger = i, a, b
+                    w_dur, w_vel, s_vel = a_dur, a_vel, b_vel
+                if str(weaker["id"]) not in keep_ids and (w_vel <= s_vel * 0.85 or w_dur < 0.08):
+                    dropped.add(weaker_idx)
+                    if weaker_idx == i:
+                        break
+                continue
+
+            # Harmonic overtone partials (+12, +19, +24 semitones) on strong fundamental
+            if abs_d in _HARMONIC_INTERVALS and dt <= 0.035:
+                if d_midi > 0:
+                    upper_idx, upper, u_dur, u_vel, f_vel = j, b, b_dur, b_vel, a_vel
+                else:
+                    upper_idx, upper, u_dur, u_vel, f_vel = i, a, a_dur, a_vel, b_vel
+                if (
+                    str(upper["id"]) not in keep_ids
+                    and u_dur <= 0.14
+                    and u_vel <= f_vel * 0.50
+                    and u_vel < 52
+                ):
+                    dropped.add(upper_idx)
+                    if upper_idx == i:
+                        break
+                continue
+
+            # Simultaneous semitone spectral bleed (|delta midi| == 1 within 45ms)
+            if abs_d == 1 and dt <= 0.045:
+                if (a_vel, a_dur) >= (b_vel, b_dur):
+                    weaker_idx, weaker = j, b
+                    w_vel, w_dur, s_vel, s_dur = b_vel, b_dur, a_vel, a_dur
+                else:
+                    weaker_idx, weaker = i, a
+                    w_vel, w_dur, s_vel, s_dur = a_vel, a_dur, b_vel, b_dur
+
+                if str(weaker["id"]) not in keep_ids and (
+                    (w_vel <= s_vel * 0.72 and w_dur <= s_dur * 0.75)
+                    or (w_vel <= s_vel - 18 and w_dur <= 0.22)
+                    or (w_vel < 48 and w_dur < 0.14)
+                ):
+                    dropped.add(weaker_idx)
+                    if weaker_idx == i:
+                        break
+
+    if not dropped:
+        return notes
+    return [n for idx, n in enumerate(notes) if idx not in dropped]
+
+
 def clean_and_detect_grace(
     raw_notes: list[dict[str, Any]],
     sec_to_ql_fn: Callable[[float], float],
     local_beat_period_fn: Callable[[float], float],
     quantize_grid: str = "1/16",
     enable_pedal_clean: bool = True,
+    preserved_ids: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Detect relative grace notes using local T_beat and trim residual overlaps.
 
@@ -60,6 +160,9 @@ def clean_and_detect_grace(
         notes.append(item)
 
     notes.sort(key=lambda n: (n["t_on"], n["midi"]))
+
+    if enable_pedal_clean:
+        notes = _prune_spectral_ghosts(notes, preserved_ids=preserved_ids)
 
     # 1. Relative grace-note detection (pitch leap unrestricted)
     n_count = len(notes)
