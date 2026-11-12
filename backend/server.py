@@ -31,6 +31,7 @@ from backend.pipeline.runner import (
     export_job_midi_from_state,
     extract_agent_reviews_context,
     requantize_from_state,
+    resolve_agent_review_patches,
     run_full_pipeline,
 )
 from backend.pipeline.step0_audio_decode import AudioSecurityError, validate_audio_path
@@ -74,6 +75,7 @@ class AgentReviewDecisionPayload(BaseModel):
 
 class AgentReviewResolvePayload(BaseModel):
     expected_revision: Optional[int] = None
+    include_result: Optional[bool] = None
     decisions: list[AgentReviewDecisionPayload] = Field(default_factory=list)
 
 
@@ -340,8 +342,72 @@ def create_app(
             include_resolved=include_resolved,
         )
 
+    @app.get("/api/v1/jobs/{job_id}/notes")
+    def get_job_notes(
+        job_id: str,
+        ids: Optional[str] = Query(default=None),
+        measure_start: Optional[int] = Query(default=None, ge=1),
+        measure_end: Optional[int] = Query(default=None, ge=1),
+        needs_review: Optional[bool] = Query(default=None),
+        include_deleted: bool = Query(default=False),
+    ):
+        rec = store.get_job(job_id)
+        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Persisted job state not found")
+
+        latest = state.get("latest_result") or (rec.result if rec is not None else None) or {}
+        notes_meta = latest.get("notes_metadata") or []
+        patches_by_id = state.get("patches_by_id") or {}
+
+        id_filter = (
+            {item.strip() for item in ids.split(",") if item.strip()}
+            if ids
+            else None
+        )
+        filtered: list[dict[str, Any]] = []
+        pending_count = 0
+        total_active = 0
+
+        for n in notes_meta:
+            is_deleted = bool(n.get("deleted", False))
+            if not is_deleted:
+                total_active += 1
+                if n.get("needs_review"):
+                    pending_count += 1
+            if not include_deleted and is_deleted:
+                continue
+            nid = str(n.get("id"))
+            if id_filter is not None and nid not in id_filter:
+                continue
+            m_num = int(n.get("measure", 1))
+            if measure_start is not None and m_num < measure_start:
+                continue
+            if measure_end is not None and m_num > measure_end:
+                continue
+            if needs_review is not None and bool(n.get("needs_review", False)) != needs_review:
+                continue
+            item = dict(n)
+            if nid in patches_by_id:
+                item["patch"] = patches_by_id[nid]
+            filtered.append(item)
+
+        return {
+            "job_id": job_id,
+            "revision": int(state.get("revision") or latest.get("revision") or 1),
+            "updated_at": state.get("updated_at") or latest.get("updated_at"),
+            "total_notes": total_active,
+            "pending_review_count": pending_count,
+            "count": len(filtered),
+            "notes": filtered,
+        }
+
     @app.post("/api/v1/jobs/{job_id}/reviews/resolve")
-    def resolve_job_reviews(job_id: str, payload: AgentReviewResolvePayload):
+    def resolve_job_reviews(
+        job_id: str,
+        payload: AgentReviewResolvePayload,
+        include_result: bool = Query(default=True),
+    ):
         rec = store.get_job(job_id)
         state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
         if state is None:
@@ -387,35 +453,62 @@ def create_app(
             patch["accept_review"] = False if d.accept_review is False else True
             resolved_patches.append(patch)
 
-        next_state, result = requantize_from_state(
+        next_state, result, changed, rerendered = resolve_agent_review_patches(
             state=state,
             note_patches=resolved_patches,
         )
-        if state.get("staged"):
-            next_state["staged"] = True
-            next_state["staged_at"] = time.time()
-        store.save_state_to_disk(job_id, next_state)
+        if changed:
+            if state.get("staged"):
+                next_state["staged"] = True
+                next_state["staged_at"] = time.time()
+            store.save_state_to_disk(job_id, next_state)
 
         pending_count = sum(
             1
             for n in result.get("notes_metadata", [])
             if not n.get("deleted", False) and n.get("needs_review")
         )
-        store.publish_global(
-            "job_updated",
-            {
-                "job_id": job_id,
-                "revision": next_state.get("revision"),
-                "updated_at": next_state.get("updated_at"),
-                "pending_review_count": pending_count,
-                "source": "agent_resolve",
-                "resolved_count": len(resolved_patches),
-            },
+        resolved_count = len(resolved_patches) if changed else 0
+
+        if changed:
+            store.publish_global(
+                "job_updated",
+                {
+                    "job_id": job_id,
+                    "revision": next_state.get("revision"),
+                    "updated_at": next_state.get("updated_at"),
+                    "pending_review_count": pending_count,
+                    "source": "agent_resolve",
+                    "resolved_count": resolved_count,
+                },
+            )
+
+        want_full = (
+            payload.include_result if payload.include_result is not None else include_result
         )
+        if not want_full:
+            touched_ids = {str(p["id"]) for p in resolved_patches}
+            updated_notes = [
+                n for n in result.get("notes_metadata", []) if str(n.get("id")) in touched_ids
+            ]
+            return {
+                "job_id": job_id,
+                "revision": result.get("revision"),
+                "updated_at": result.get("updated_at"),
+                "resolved_count": resolved_count,
+                "pending_review_count": pending_count,
+                "no_op": not changed,
+                "rerendered": rerendered,
+                "patches_by_id": next_state.get("patches_by_id", {}),
+                "updated_notes": updated_notes,
+            }
+
         return {
             **result,
-            "resolved_count": len(resolved_patches),
+            "resolved_count": resolved_count,
             "pending_review_count": pending_count,
+            "no_op": not changed,
+            "rerendered": rerendered,
         }
 
     @app.post("/api/v1/jobs/{job_id}/requantize")

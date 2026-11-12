@@ -118,9 +118,10 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
         jobId: agentInfoSummary.jobId,
         endpoints: {
           listJobs: "GET /api/v1/jobs",
-          getReviews: `GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=1`,
-          getAudioSlice: `GET /api/v1/jobs/${agentInfoSummary.jobId}/audio/slice?start_sec=0&end_sec=5`,
-          resolveReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve`,
+          getReviews: `GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=0`,
+          getNotes: `GET /api/v1/jobs/${agentInfoSummary.jobId}/notes`,
+          getAudioSlice: `GET /api/v1/jobs/${agentInfoSummary.jobId}/audio/slice?start_sec=0&end_sec=0.4`,
+          resolveReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false`,
         },
       },
       null,

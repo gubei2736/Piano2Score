@@ -324,6 +324,118 @@ def requantize_from_state(
     return next_state, result
 
 
+def resolve_agent_review_patches(
+    state: dict[str, Any],
+    note_patches: Optional[list[dict[str, Any]]] = None,
+) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
+    """Apply agent review decisions efficiently.
+
+    Returns ``(next_state, result, changed, rerendered)``:
+    - No-op requests skip both music21 rendering and revision increments.
+    - Metadata-only accept/review-flag updates mutate cached metadata in O(1) without music21.
+    - Structural changes (delete, hand reassignment, transpose, keep_grace) invoke full requantize.
+    """
+    incoming = [dict(p) for p in (note_patches or []) if p.get("id")]
+    latest = state.get("latest_result")
+    prev_patches: dict[str, dict[str, Any]] = dict(state.get("patches_by_id") or {})
+
+    if not incoming:
+        if isinstance(latest, dict):
+            return state, latest, False, False
+        next_state, result = requantize_from_state(state=state, note_patches=[])
+        return next_state, result, True, True
+
+    merged_patches: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in prev_patches.items()
+    }
+    for p in incoming:
+        nid = str(p["id"])
+        existing = dict(merged_patches.get(nid, {"id": nid}))
+        for k, v in p.items():
+            if v is not None:
+                existing[k] = v
+        merged_patches[nid] = existing
+
+    patches_changed = merged_patches != prev_patches
+
+    if isinstance(latest, dict) and isinstance(latest.get("notes_metadata"), list):
+        meta_by_id = {
+            str(item.get("id")): item
+            for item in latest["notes_metadata"]
+            if item.get("id") is not None
+        }
+        needs_rerender = False
+        review_state_changed = False
+
+        for p in incoming:
+            nid = str(p["id"])
+            cur_meta = meta_by_id.get(nid)
+            if cur_meta is None:
+                # Restoring a previously deleted/pruned note requires full requantize
+                needs_rerender = True
+                break
+
+            if p.get("deleted") is not None and bool(p["deleted"]) != bool(cur_meta.get("deleted", False)):
+                needs_rerender = True
+                break
+            if p.get("hand") in {"left", "right"} and p["hand"] != cur_meta.get("hand"):
+                needs_rerender = True
+                break
+            if isinstance(p.get("midi_offset"), (int, float)):
+                prev_offset = int((prev_patches.get(nid) or {}).get("midi_offset", 0))
+                if int(p["midi_offset"]) != prev_offset:
+                    needs_rerender = True
+                    break
+            if p.get("keep_grace") is True and (
+                not bool(cur_meta.get("is_grace", False))
+                or bool(cur_meta.get("deleted", False))
+            ):
+                needs_rerender = True
+                break
+
+            if p.get("accept_review") is True and bool(cur_meta.get("needs_review", False)):
+                review_state_changed = True
+            elif p.get("accept_review") is False and not bool(cur_meta.get("needs_review", False)):
+                review_state_changed = True
+
+        if not needs_rerender:
+            if not patches_changed and not review_state_changed:
+                return state, latest, False, False
+
+            next_state = copy.deepcopy(state)
+            next_result = copy.deepcopy(latest)
+            next_rev = int(next_state.get("revision") or 1) + 1
+            now_ts = round(time.time(), 3)
+
+            next_meta_by_id = {
+                str(item.get("id")): item
+                for item in next_result.get("notes_metadata", [])
+                if item.get("id") is not None
+            }
+            for p in incoming:
+                nid = str(p["id"])
+                target = next_meta_by_id.get(nid)
+                if target is None:
+                    continue
+                if p.get("accept_review") is True:
+                    target["needs_review"] = False
+                elif p.get("accept_review") is False:
+                    target["needs_review"] = True
+
+            next_result["patches_by_id"] = merged_patches
+            next_result["revision"] = next_rev
+            next_result["updated_at"] = now_ts
+
+            next_state["patches_by_id"] = merged_patches
+            next_state["revision"] = next_rev
+            next_state["updated_at"] = now_ts
+            next_state["latest_result"] = next_result
+            return next_state, next_result, True, False
+
+    next_state, result = requantize_from_state(state=state, note_patches=incoming)
+    return next_state, result, True, True
+
+
 def export_job_midi_from_state(state: dict[str, Any]) -> bytes:
     """Build split-hand MIDI bytes reflecting latest user patches and tempo from persisted state."""
     latest = state.get("latest_result", {})
@@ -424,9 +536,9 @@ def extract_agent_reviews_context(
         entry = _serialize_compact(m)
         t_on = float(entry["t_on"])
         t_off = float(entry["t_off"])
-        slice_start = round(max(0.0, t_on - 1.5), 3)
-        max_end = duration_sec if duration_sec > 0.1 else (t_off + 2.0)
-        slice_end = round(min(max_end, max(t_off, t_on) + 1.5), 3)
+        slice_start = round(max(0.0, t_on - 0.35), 3)
+        max_end = duration_sec if duration_sec > 0.1 else (t_off + 1.0)
+        slice_end = round(min(max_end, max(t_off + 0.35, t_on + 0.65)), 3)
         entry["review_reason"] = m.get("review_reason")
         entry["review_detail"] = m.get("review_detail")
         entry["audio_slice_url"] = (

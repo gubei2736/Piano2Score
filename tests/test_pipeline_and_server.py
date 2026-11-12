@@ -1075,6 +1075,92 @@ def test_agent_review_api_and_audio_slice(tmp_path: Path) -> None:
         assert len(after_rev.json().get("resolved_notes", [])) >= 2
 
 
+def test_agent_fast_path_noop_lightweight_resolve_and_notes_endpoint(tmp_path: Path) -> None:
+    data_dir, job_id = _seed_agent_test_job(tmp_path, job_id="job_fast_path")
+    token = "fast_path_token_123"
+    app = create_app(data_dir=data_dir, auth_token=token)
+    headers = {"X-P2S-Token": token}
+
+    with TestClient(app) as client:
+        # 1. Empty decisions -> no-op, revision stays 1
+        noop_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve?include_result=false",
+            headers=headers,
+            json={"expected_revision": 1, "decisions": []},
+        )
+        assert noop_resp.status_code == 200
+        noop_body = noop_resp.json()
+        assert noop_body["no_op"] is True
+        assert noop_body["rerendered"] is False
+        assert noop_body["revision"] == 1
+        assert noop_body["resolved_count"] == 0
+        assert "musicxml_content" not in noop_body
+
+        # 2. Metadata-only accept -> skips music21 rerender, compact payload, updates revision & /notes
+        accept_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve?include_result=false",
+            headers=headers,
+            json={
+                "expected_revision": 1,
+                "decisions": [{"id": "n_review_split", "action": "accept"}],
+            },
+        )
+        assert accept_resp.status_code == 200
+        accept_body = accept_resp.json()
+        assert accept_body["no_op"] is False
+        assert accept_body["rerendered"] is False
+        assert accept_body["revision"] == 2
+        assert accept_body["resolved_count"] == 1
+        assert "musicxml_content" not in accept_body
+        assert len(accept_body["updated_notes"]) == 1
+        assert accept_body["updated_notes"][0]["id"] == "n_review_split"
+        assert accept_body["updated_notes"][0]["needs_review"] is False
+
+        # 3. Repeating identical accept -> detected as no-op, revision remains 2
+        repeat_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve?include_result=false",
+            headers=headers,
+            json={
+                "expected_revision": 2,
+                "decisions": [{"id": "n_review_split", "action": "accept"}],
+            },
+        )
+        assert repeat_resp.status_code == 200
+        assert repeat_resp.json()["no_op"] is True
+        assert repeat_resp.json()["revision"] == 2
+
+        # 4. Structural edit -> rerenders MusicXML, still omits musicxml when include_result=false
+        struct_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve?include_result=false",
+            headers=headers,
+            json={
+                "expected_revision": 2,
+                "decisions": [{"id": "n_review_pitch", "action": "transpose", "midi_offset": 1}],
+            },
+        )
+        assert struct_resp.status_code == 200
+        struct_body = struct_resp.json()
+        assert struct_body["no_op"] is False
+        assert struct_body["rerendered"] is True
+        assert struct_body["revision"] == 3
+        assert "musicxml_content" not in struct_body
+        assert struct_body["updated_notes"][0]["midi"] == 67
+
+        # 5. Lightweight GET /notes filtering works without pulling full MusicXML
+        notes_resp = client.get(
+            f"/api/v1/jobs/{job_id}/notes?ids=n_review_split,n_review_pitch",
+            headers=headers,
+        )
+        assert notes_resp.status_code == 200
+        notes_body = notes_resp.json()
+        assert "musicxml_content" not in notes_body
+        assert notes_body["revision"] == 3
+        assert notes_body["count"] == 2
+        by_id = {n["id"]: n for n in notes_body["notes"]}
+        assert by_id["n_review_split"]["needs_review"] is False
+        assert by_id["n_review_pitch"]["midi"] == 67
+
+
 def test_score_tempo_override_and_midi_scaling(tmp_path: Path) -> None:
     data_dir, job_id = _seed_agent_test_job(tmp_path, job_id="job_tempo_test")
     token = "tempo_test_token_456"
