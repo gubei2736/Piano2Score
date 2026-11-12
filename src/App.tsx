@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Midi } from "@tonejs/midi";
-import { Check, FileAudio, FileMusic, FileText, Loader2, Music2, Upload, X } from "lucide-react";
+import { Check, FileAudio, FileMusic, FileText, Loader2, RotateCcw, Trash2, Upload, X } from "lucide-react";
 import * as Tone from "tone";
 import type WaveSurfer from "wavesurfer.js";
 import { AudioSyncStrip } from "./components/AudioSyncStrip";
 import { QuickFixSidebar } from "./components/QuickFixSidebar";
 import { SheetCanvas } from "./components/SheetCanvas";
 import { TopPlayerBar } from "./components/TopPlayerBar";
-import { WorkspaceSidebar, type WorkspaceTrackItem } from "./components/WorkspaceSidebar";
+import {
+  WorkspaceSidebar,
+  type StagedDraftItem,
+  type WorkspaceTrackItem,
+} from "./components/WorkspaceSidebar";
 import { DEMO_JOB_RESULT } from "./demo/sampleScore";
 import type {
   BackendConfig,
@@ -36,12 +40,82 @@ interface TrackState {
   patchesById: Record<string, NotePatch>;
 }
 
+interface StagedDraftRecord {
+  id: string;
+  title: string;
+  updatedAt: number;
+  isDemo: boolean;
+  result: JobResultResponse;
+  patchesById: Record<string, NotePatch>;
+}
+
+const STAGED_STORAGE_KEY = "p2s_staged_drafts_v1";
+
+// Sparse acoustic Salamander Grand Piano V3 sample map bundled under public/piano/
+const PIANO_SAMPLE_URLS: Record<string, string> = {
+  A0: "A0.mp3",
+  C1: "C1.mp3",
+  "D#1": "Ds1.mp3",
+  "F#1": "Fs1.mp3",
+  A1: "A1.mp3",
+  C2: "C2.mp3",
+  "D#2": "Ds2.mp3",
+  "F#2": "Fs2.mp3",
+  A2: "A2.mp3",
+  C3: "C3.mp3",
+  "D#3": "Ds3.mp3",
+  "F#3": "Fs3.mp3",
+  A3: "A3.mp3",
+  C4: "C4.mp3",
+  "D#4": "Ds4.mp3",
+  "F#4": "Fs4.mp3",
+  A4: "A4.mp3",
+  C5: "C5.mp3",
+  "D#5": "Ds5.mp3",
+  "F#5": "Fs5.mp3",
+  A5: "A5.mp3",
+  C6: "C6.mp3",
+  "D#6": "Ds6.mp3",
+  "F#6": "Fs6.mp3",
+  A6: "A6.mp3",
+  C7: "C7.mp3",
+  "D#7": "Ds7.mp3",
+  "F#7": "Fs7.mp3",
+  A7: "A7.mp3",
+  C8: "C8.mp3",
+};
+
+function loadLocalStagedDrafts(): Record<string, StagedDraftRecord> {
+  try {
+    const raw = window.localStorage.getItem(STAGED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, StagedDraftRecord>;
+    }
+  } catch {
+    // ignore corrupt local draft cache
+  }
+  return {};
+}
+
+function persistLocalStagedDrafts(drafts: Record<string, StagedDraftRecord>): void {
+  try {
+    window.localStorage.setItem(STAGED_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function App(): React.ReactElement {
   const [backendConfig, setBackendConfig] = useState<BackendConfig | null>(null);
   const [viewStage, setViewStage] = useState<ViewStage>("import");
   const [tracks, setTracks] = useState<Record<string, TrackState>>({});
   const [trackOrder, setTrackOrder] = useState<string[]>([]);
   const [activeTrackId, setActiveTrackId] = useState<string>("");
+  const [stagedDraftsMap, setStagedDraftsMap] = useState<Record<string, StagedDraftRecord>>(() =>
+    loadLocalStagedDrafts()
+  );
 
   // SSE transcription state
   const [progressInfo, setProgressInfo] = useState<JobProgressEvent>({
@@ -72,7 +146,10 @@ export function App(): React.ReactElement {
   const [selectedNote, setSelectedNote] = useState<NoteMetadata | null>(null);
 
   const wsRef = useRef<WaveSurfer | null>(null);
-  const synthRef = useRef<Tone.PolySynth | null>(null);
+  const samplerRef = useRef<Tone.Sampler | null>(null);
+  const samplerLoadedRef = useRef<boolean>(false);
+  const samplerInitPromiseRef = useRef<Promise<Tone.Sampler> | null>(null);
+  const fallbackSynthRef = useRef<Tone.PolySynth | null>(null);
   const playheadSecRef = useRef<number>(0);
   const lastSynthSecRef = useRef<number>(-0.02);
   const playedNotesRef = useRef<Set<string>>(new Set());
@@ -90,14 +167,55 @@ export function App(): React.ReactElement {
     }, 3200);
   }, []);
 
-  // Obtain dynamic sidecar port + token via Electron preload
+  // Obtain dynamic sidecar port + token via Electron preload & hydrate backend staged drafts
   useEffect(() => {
     let mounted = true;
     if (window.piano2score) {
       window.piano2score
         .getBackendConfig()
-        .then((cfg) => {
-          if (mounted) setBackendConfig(cfg);
+        .then(async (cfg) => {
+          if (!mounted) return;
+          setBackendConfig(cfg);
+          try {
+            const resp = await fetch(`${cfg.baseUrl}/api/v1/staged`, {
+              headers: { "X-P2S-Token": cfg.token },
+            });
+            if (!resp.ok || !mounted) return;
+            const payload = (await resp.json()) as {
+              items?: Array<{
+                job_id?: string;
+                title?: string;
+                staged_at?: number;
+                result?: JobResultResponse;
+                patches_by_id?: Record<string, NotePatch>;
+              }>;
+            };
+            const list = Array.isArray(payload?.items) ? payload.items : [];
+            if (list.length > 0) {
+              setStagedDraftsMap((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const item of list) {
+                  if (item?.job_id && item?.result && !next[item.job_id]) {
+                    next[item.job_id] = {
+                      id: item.job_id,
+                      title: item.title || item.result.audio_filename || item.job_id,
+                      updatedAt:
+                        typeof item.staged_at === "number" ? Math.round(item.staged_at * 1000) : Date.now(),
+                      isDemo: false,
+                      result: item.result,
+                      patchesById: item.patches_by_id || {},
+                    };
+                    changed = true;
+                  }
+                }
+                if (changed) persistLocalStagedDrafts(next);
+                return changed ? next : prev;
+              });
+            }
+          } catch {
+            // ignore transient sidecar sync error
+          }
         })
         .catch((err) => {
           console.error("Failed to fetch backend config:", err);
@@ -126,8 +244,23 @@ export function App(): React.ReactElement {
           id: t.id,
           title: t.result.audio_filename || t.title,
           isDemo: t.isDemo,
+          isStaged: Boolean(stagedDraftsMap[t.id]),
         })),
-    [trackOrder, tracks]
+    [trackOrder, tracks, stagedDraftsMap]
+  );
+
+  const stagedDraftItems: StagedDraftItem[] = useMemo(
+    () =>
+      Object.values(stagedDraftsMap)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .map((d) => ({
+          id: d.id,
+          title: d.title,
+          detectedKey: d.result.detected_key,
+          detectedTimeSignature: d.result.detected_time_signature,
+          updatedAt: d.updatedAt,
+        })),
+    [stagedDraftsMap]
   );
 
   const totalMeasures = useMemo(() => {
@@ -164,43 +297,93 @@ export function App(): React.ReactElement {
     return Math.max(4.0, (lastMap?.sec ?? 15.0) + 1.5);
   }, [activeResult]);
 
+  const releaseAllScoreAudio = useCallback(() => {
+    samplerRef.current?.releaseAll?.();
+    fallbackSynthRef.current?.releaseAll?.();
+  }, []);
+
+  const ensureSamplerInstance = useCallback((): Promise<Tone.Sampler> => {
+    if (samplerRef.current && samplerLoadedRef.current) {
+      return Promise.resolve(samplerRef.current);
+    }
+    if (samplerInitPromiseRef.current) {
+      return samplerInitPromiseRef.current;
+    }
+
+    const promise = new Promise<Tone.Sampler>((resolve) => {
+      let settled = false;
+      const done = (instance: Tone.Sampler) => {
+        if (settled) return;
+        settled = true;
+        samplerLoadedRef.current = true;
+        resolve(instance);
+      };
+
+      const sampler = new Tone.Sampler({
+        urls: PIANO_SAMPLE_URLS,
+        baseUrl: "./piano/",
+        release: 1.2,
+        attack: 0,
+        onload: () => done(sampler),
+        onerror: (err) => {
+          console.warn("Salamander piano sample decode warning:", err);
+          if (!settled) {
+            settled = true;
+            resolve(sampler);
+          }
+        },
+      }).toDestination();
+      sampler.volume.value = -3;
+      samplerRef.current = sampler;
+
+      // Failsafe so slow decode never permanently hangs awaiting UI
+      window.setTimeout(() => done(sampler), 4000);
+    });
+
+    samplerInitPromiseRef.current = promise;
+    return promise;
+  }, []);
+
+  // Pre-warm Salamander piano samples when entering the workbench
+  useEffect(() => {
+    if (viewStage === "workbench" && !samplerInitPromiseRef.current) {
+      void ensureSamplerInstance();
+    }
+  }, [viewStage, ensureSamplerInstance]);
+
   const ensureToneReady = useCallback(async () => {
     if (Tone.getContext().state !== "running") {
       await Tone.start().catch(() => {});
     }
-    if (!synthRef.current) {
-      synthRef.current = new Tone.PolySynth({
-        voice: Tone.Synth,
-        maxPolyphony: 64,
-        options: {
-          oscillator: { type: "triangle" },
-          envelope: { attack: 0.008, decay: 0.3, sustain: 0.25, release: 0.9 },
-        },
-      }).toDestination();
-      synthRef.current.volume.value = -6;
-    }
-  }, []);
+    await ensureSamplerInstance();
+  }, [ensureSamplerInstance]);
 
-  // Trigger Tone.js score notes between [prevSec, nextSec]
+  // Trigger open-source Salamander Grand Piano samples between [prevSec, nextSec]
   const triggerScoreAudioWindow = useCallback(
     (prevSec: number, nextSec: number) => {
       if (!activeResult || channel === "audio_only") return;
       if (nextSec <= prevSec || nextSec - prevSec > 1.5) return;
 
-      if (!synthRef.current) {
-        synthRef.current = new Tone.PolySynth({
-          voice: Tone.Synth,
-          maxPolyphony: 64,
-          options: {
-            oscillator: { type: "triangle" },
-            envelope: { attack: 0.008, decay: 0.3, sustain: 0.25, release: 0.9 },
-          },
-        }).toDestination();
-        synthRef.current.volume.value = -6;
+      if (!samplerRef.current) {
+        void ensureSamplerInstance();
       }
-
       if (Tone.getContext().state !== "running") {
         void Tone.start().catch(() => {});
+      }
+
+      const samplerReady = samplerRef.current && samplerLoadedRef.current;
+      let fallbackSynth = fallbackSynthRef.current;
+      if (!samplerReady && !fallbackSynth) {
+        fallbackSynth = new Tone.PolySynth({
+          voice: Tone.Synth,
+          maxPolyphony: 48,
+          options: {
+            oscillator: { type: "triangle" },
+            envelope: { attack: 0.008, decay: 0.3, sustain: 0.2, release: 0.8 },
+          },
+        }).toDestination();
+        fallbackSynth.volume.value = -8;
+        fallbackSynthRef.current = fallbackSynth;
       }
 
       const bpm = Math.max(20, activeResult.average_bpm || 80);
@@ -210,17 +393,23 @@ export function App(): React.ReactElement {
         if (n.deleted || playedNotesRef.current.has(n.id)) continue;
         if (n.onset_sec >= prevSec - 0.002 && n.onset_sec <= nextSec) {
           playedNotesRef.current.add(n.id);
-          const durSec = Math.max(0.12, Math.min(2.5, (n.duration_ql || 0.5) * secPerQl));
-          const freq = Tone.Frequency(n.midi, "midi").toFrequency();
+          const durSec = Math.max(0.12, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
+          const velocity = n.is_grace ? 0.55 : 0.85;
           try {
-            synthRef.current.triggerAttackRelease(freq, durSec);
+            if (samplerReady && samplerRef.current) {
+              const noteName = Tone.Frequency(n.midi, "midi").toNote();
+              samplerRef.current.triggerAttackRelease(noteName, durSec, undefined, velocity);
+            } else if (fallbackSynth) {
+              const freq = Tone.Frequency(n.midi, "midi").toFrequency();
+              fallbackSynth.triggerAttackRelease(freq, durSec, undefined, velocity);
+            }
           } catch {
             // ignore transient voice limits
           }
         }
       }
     },
-    [activeResult, channel, playbackRate]
+    [activeResult, channel, playbackRate, ensureSamplerInstance]
   );
 
   // Unified 60fps playback loop: polls WaveSurfer for real audio OR advances clock in demo mode
@@ -230,7 +419,7 @@ export function App(): React.ReactElement {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      synthRef.current?.releaseAll?.();
+      releaseAllScoreAudio();
       return;
     }
 
@@ -323,27 +512,30 @@ export function App(): React.ReactElement {
     (nextChannel: ListeningChannel) => {
       setChannel(nextChannel);
       if (nextChannel === "audio_only") {
-        synthRef.current?.releaseAll?.();
+        releaseAllScoreAudio();
       } else {
         void ensureToneReady();
         playedNotesRef.current.clear();
         lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
       }
     },
-    [ensureToneReady]
+    [ensureToneReady, releaseAllScoreAudio]
   );
 
-  const handleSeekSec = useCallback((sec: number) => {
-    const clamped = Math.max(0, sec);
-    playheadSecRef.current = clamped;
-    lastSynthSecRef.current = Math.max(-0.02, clamped - 0.015);
-    playedNotesRef.current.clear();
-    synthRef.current?.releaseAll?.();
-    setCurrentSec(clamped);
-    if (wsRef.current) {
-      wsRef.current.setTime(clamped);
-    }
-  }, []);
+  const handleSeekSec = useCallback(
+    (sec: number) => {
+      const clamped = Math.max(0, sec);
+      playheadSecRef.current = clamped;
+      lastSynthSecRef.current = Math.max(-0.02, clamped - 0.015);
+      playedNotesRef.current.clear();
+      releaseAllScoreAudio();
+      setCurrentSec(clamped);
+      if (wsRef.current) {
+        wsRef.current.setTime(clamped);
+      }
+    },
+    [releaseAllScoreAudio]
+  );
 
   const handleJumpMeasure = useCallback(
     (measure: number) => {
@@ -356,17 +548,206 @@ export function App(): React.ReactElement {
     [activeResult, activeBarQl, handleSeekSec]
   );
 
-  const handleSelectTrack = useCallback((id: string) => {
-    setActiveTrackId(id);
-    setIsPlaying(false);
-    playheadSecRef.current = 0;
-    lastSynthSecRef.current = -0.02;
-    playedNotesRef.current.clear();
-    synthRef.current?.releaseAll?.();
-    setCurrentSec(0);
-    setSelectedNote(null);
-    setViewStage("workbench");
-  }, []);
+  const handleSelectTrack = useCallback(
+    (id: string) => {
+      setActiveTrackId(id);
+      setIsPlaying(false);
+      playheadSecRef.current = 0;
+      lastSynthSecRef.current = -0.02;
+      playedNotesRef.current.clear();
+      releaseAllScoreAudio();
+      setCurrentSec(0);
+      setSelectedNote(null);
+      setViewStage("workbench");
+    },
+    [releaseAllScoreAudio]
+  );
+
+  const syncStagedDraft = useCallback(
+    (id: string, title: string, result: JobResultResponse, patchesById: Record<string, NotePatch>, isDemo: boolean) => {
+      setStagedDraftsMap((prev) => {
+        const next: Record<string, StagedDraftRecord> = {
+          ...prev,
+          [id]: {
+            id,
+            title,
+            updatedAt: Date.now(),
+            isDemo,
+            result,
+            patchesById,
+          },
+        };
+        persistLocalStagedDrafts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const resolveBackendCfg = useCallback(async (): Promise<BackendConfig | null> => {
+    if (backendConfig) return backendConfig;
+    if (window.piano2score) {
+      try {
+        const cfg = await window.piano2score.getBackendConfig();
+        setBackendConfig(cfg);
+        return cfg;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }, [backendConfig]);
+
+  const handleStageTrack = useCallback(
+    (trackId: string) => {
+      const target = tracks[trackId];
+      if (!target) return;
+      const title = target.result.audio_filename || target.title || trackId;
+      syncStagedDraft(trackId, title, target.result, target.patchesById, target.isDemo);
+      if (!target.isDemo) {
+        void resolveBackendCfg().then((cfg) => {
+          if (!cfg) return;
+          return fetch(`${cfg.baseUrl}/api/v1/jobs/${trackId}/stage`, {
+            method: "POST",
+            headers: { "X-P2S-Token": cfg.token },
+          }).catch(() => {});
+        });
+      }
+      showToast(`已暂存《${title}》，可随时继续编辑`);
+    },
+    [tracks, syncStagedDraft, resolveBackendCfg, showToast]
+  );
+
+  const handleDeleteTrack = useCallback(
+    async (trackId: string) => {
+      const target = tracks[trackId];
+      if (!target) return;
+      const title = target.result.audio_filename || target.title || trackId;
+      if (target.audioBlobUrl) {
+        URL.revokeObjectURL(target.audioBlobUrl);
+      }
+
+      const remainingIds = trackOrder.filter((id) => id !== trackId);
+      setTracks((prev) => {
+        const next = { ...prev };
+        delete next[trackId];
+        return next;
+      });
+      setTrackOrder(remainingIds);
+
+      setStagedDraftsMap((prev) => {
+        if (!prev[trackId]) return prev;
+        const next = { ...prev };
+        delete next[trackId];
+        persistLocalStagedDrafts(next);
+        return next;
+      });
+
+      if (activeTrackId === trackId) {
+        setIsPlaying(false);
+        playheadSecRef.current = 0;
+        lastSynthSecRef.current = -0.02;
+        playedNotesRef.current.clear();
+        releaseAllScoreAudio();
+        setCurrentSec(0);
+        setSelectedNote(null);
+
+        if (remainingIds.length > 0) {
+          setActiveTrackId(remainingIds[0]);
+          setViewStage("workbench");
+        } else {
+          setActiveTrackId("");
+          setViewStage("import");
+        }
+      }
+
+      if (!target.isDemo) {
+        const cfg = await resolveBackendCfg();
+        if (cfg) {
+          await fetch(`${cfg.baseUrl}/api/v1/jobs/${trackId}`, {
+            method: "DELETE",
+            headers: { "X-P2S-Token": cfg.token },
+          }).catch(() => {});
+        }
+      }
+      showToast(`已删除曲目《${title}》`);
+    },
+    [tracks, trackOrder, activeTrackId, resolveBackendCfg, releaseAllScoreAudio, showToast]
+  );
+
+  const handleDeleteDraft = useCallback(
+    async (draftId: string) => {
+      const draft = stagedDraftsMap[draftId];
+      setStagedDraftsMap((prev) => {
+        if (!prev[draftId]) return prev;
+        const next = { ...prev };
+        delete next[draftId];
+        persistLocalStagedDrafts(next);
+        return next;
+      });
+      if (draft && !draft.isDemo) {
+        const cfg = await resolveBackendCfg();
+        if (cfg) {
+          await fetch(`${cfg.baseUrl}/api/v1/jobs/${draftId}`, {
+            method: "DELETE",
+            headers: { "X-P2S-Token": cfg.token },
+          }).catch(() => {});
+        }
+      }
+      showToast(`已删除暂存曲目《${draft?.title || draftId}》`);
+    },
+    [stagedDraftsMap, resolveBackendCfg, showToast]
+  );
+
+  const handleResumeDraft = useCallback(
+    async (draftId: string) => {
+      const draft = stagedDraftsMap[draftId];
+      if (!draft) return;
+
+      let audioBlobUrl: string | null = tracks[draftId]?.audioBlobUrl ?? null;
+      if (!audioBlobUrl && !draft.isDemo && draft.result.audio_url) {
+        const cfg = await resolveBackendCfg();
+        if (cfg) {
+          try {
+            const resp = await fetch(`${cfg.baseUrl}${draft.result.audio_url}`, {
+              headers: { "X-P2S-Token": cfg.token },
+            });
+            if (resp.ok) {
+              const blob = await resp.blob();
+              audioBlobUrl = URL.createObjectURL(blob);
+            }
+          } catch {
+            // Audio sidecar might no longer have original file if cleared; score still restores cleanly
+          }
+        }
+      }
+
+      setTracks((prev) => ({
+        ...prev,
+        [draft.id]: {
+          id: draft.id,
+          title: draft.title,
+          result: draft.result,
+          audioBlobUrl,
+          isDemo: draft.isDemo,
+          patchesById: draft.patchesById || {},
+        },
+      }));
+      setTrackOrder((prev) => (prev.includes(draft.id) ? prev : [...prev, draft.id]));
+      setActiveTrackId(draft.id);
+      setIsPlaying(false);
+      playheadSecRef.current = 0;
+      lastSynthSecRef.current = -0.02;
+      playedNotesRef.current.clear();
+      releaseAllScoreAudio();
+      setCurrentSec(0);
+      setSelectedNote(null);
+      setShowImportModal(false);
+      setViewStage("workbench");
+      showToast(`已恢复暂存曲目《${draft.title}》，可继续编辑`);
+    },
+    [stagedDraftsMap, tracks, resolveBackendCfg, releaseAllScoreAudio, showToast]
+  );
 
   // Load demo workbench score for instant UI preview
   const handleLoadDemo = () => {
@@ -387,7 +768,7 @@ export function App(): React.ReactElement {
     playheadSecRef.current = 0;
     lastSynthSecRef.current = -0.02;
     playedNotesRef.current.clear();
-    synthRef.current?.releaseAll?.();
+    releaseAllScoreAudio();
     setCurrentSec(0);
     setIsPlaying(false);
     setSelectedNote(null);
@@ -485,7 +866,7 @@ export function App(): React.ReactElement {
             playheadSecRef.current = 0;
             lastSynthSecRef.current = -0.02;
             playedNotesRef.current.clear();
-            synthRef.current?.releaseAll?.();
+            releaseAllScoreAudio();
             setCurrentSec(0);
             setIsPlaying(false);
             setSelectedNote(null);
@@ -676,6 +1057,15 @@ export function App(): React.ReactElement {
           patchesById: nextPatches,
         },
       }));
+      if (stagedDraftsMap[activeTrack.id]) {
+        syncStagedDraft(
+          activeTrack.id,
+          updatedResult.audio_filename || activeTrack.title,
+          updatedResult,
+          nextPatches,
+          activeTrack.isDemo
+        );
+      }
       if (selectedNote) {
         const refreshed = updatedNotes.find((n) => n.id === selectedNote.id) || null;
         setSelectedNote(refreshed && !refreshed.deleted ? refreshed : null);
@@ -721,6 +1111,15 @@ export function App(): React.ReactElement {
           patchesById: nextPatches,
         },
       }));
+      if (stagedDraftsMap[activeTrack.id]) {
+        syncStagedDraft(
+          activeTrack.id,
+          updatedResult.audio_filename || activeTrack.title,
+          updatedResult,
+          nextPatches,
+          activeTrack.isDemo
+        );
+      }
       if (selectedNote) {
         const refreshed = data.notes_metadata.find((n) => n.id === selectedNote.id) || null;
         setSelectedNote(refreshed && !refreshed.deleted ? refreshed : null);
@@ -859,7 +1258,11 @@ export function App(): React.ReactElement {
           }}
         >
           <div className="flex items-center gap-2 min-w-0 pr-36">
-            <Music2 className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-primary)" }} />
+            <img
+              src="./icon.png"
+              alt="Piano2Score"
+              className="w-4 h-4 rounded-[3px] shrink-0 object-cover"
+            />
             <span className="font-medium truncate" style={{ color: "var(--ink-primary)" }}>
               Piano2Score
             </span>
@@ -892,16 +1295,15 @@ export function App(): React.ReactElement {
       />
 
       {viewStage === "import" && (
-        <main className="workbench-canvas flex-1 flex items-center justify-center p-6">
+        <main className="workbench-canvas flex-1 flex items-center justify-center p-6 overflow-y-auto">
           <div
             className="score-sheet max-w-lg w-full rounded-2xl p-8 text-center space-y-5"
           >
-            <div
-              className="w-14 h-14 mx-auto rounded-2xl flex items-center justify-center text-white"
-              style={{ backgroundColor: "var(--accent-primary)" }}
-            >
-              <Music2 className="w-7 h-7" />
-            </div>
+            <img
+              src="./icon.png"
+              alt="Piano2Score Logo"
+              className="w-16 h-16 mx-auto rounded-2xl shadow-md object-cover"
+            />
 
             <div>
               <h1 className="serif-music text-2xl font-bold">导入纯钢琴音频生成五线谱</h1>
@@ -962,6 +1364,60 @@ export function App(): React.ReactElement {
               </div>
             )}
 
+            {stagedDraftItems.length > 0 && (
+              <div
+                className="pt-3 border-t text-left space-y-2"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="text-xs font-semibold flex items-center justify-between">
+                  <span style={{ color: "var(--ink-primary)" }}>
+                    已暂存曲目 · 继续编辑 ({stagedDraftItems.length})
+                  </span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                  {stagedDraftItems.map((draft) => (
+                    <div
+                      key={draft.id}
+                      className="px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs"
+                      style={{
+                        backgroundColor: "var(--bg-panel)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">{draft.title}</div>
+                        <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                          {draft.detectedKey} · {draft.detectedTimeSignature}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`resume-draft-${draft.id}`}
+                          onClick={() => handleResumeDraft(draft.id)}
+                          className="h-7 px-2.5 rounded-lg text-[11px] font-semibold text-white inline-flex items-center gap-1 hover:opacity-90 transition"
+                          style={{ backgroundColor: "var(--accent-primary)" }}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          继续编辑
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`delete-draft-${draft.id}`}
+                          onClick={() => handleDeleteDraft(draft.id)}
+                          title="删除该暂存曲目"
+                          className="h-7 w-7 rounded-lg border inline-flex items-center justify-center text-red-500 hover:bg-red-500/10 transition"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="pt-2 border-t flex items-center justify-between text-xs" style={{ borderColor: "var(--border-subtle)" }}>
               <span style={{ color: "var(--ink-muted)" }}>首次使用可先预览交互式工作台：</span>
               <button
@@ -1012,6 +1468,11 @@ export function App(): React.ReactElement {
             tracks={sidebarTracks}
             activeTrackId={activeTrackId}
             onSelectTrack={handleSelectTrack}
+            onStageTrack={handleStageTrack}
+            onDeleteTrack={handleDeleteTrack}
+            stagedDrafts={stagedDraftItems}
+            onResumeDraft={handleResumeDraft}
+            onDeleteDraft={handleDeleteDraft}
             onOpenImport={() => setShowImportModal(true)}
             notesMetadata={activeResult.notes_metadata}
             totalMeasures={totalMeasures}
@@ -1050,9 +1511,7 @@ export function App(): React.ReactElement {
               timeMap={activeResult.time_map}
               pedalIntervals={activeResult.pedal_intervals}
               notesMetadata={activeResult.notes_metadata}
-              totalMeasures={totalMeasures}
               onSeekSec={handleSeekSec}
-              onJumpMeasure={handleJumpMeasure}
               onWavesurferReady={(ws) => {
                 wsRef.current = ws;
               }}
@@ -1060,7 +1519,7 @@ export function App(): React.ReactElement {
               onAudioFinish={() => {
                 setIsPlaying(false);
                 playedNotesRef.current.clear();
-                synthRef.current?.releaseAll?.();
+                releaseAllScoreAudio();
               }}
             />
           </div>
@@ -1199,6 +1658,48 @@ export function App(): React.ReactElement {
               />
               <span>自动修剪同声部踏板残余音尾重叠</span>
             </label>
+
+            {stagedDraftItems.filter((d) => !tracks[d.id]).length > 0 && (
+              <div className="pt-2 border-t space-y-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                <div className="text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
+                  继续编辑已暂存曲目
+                </div>
+                <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+                  {stagedDraftItems
+                    .filter((d) => !tracks[d.id])
+                    .map((draft) => (
+                      <div
+                        key={draft.id}
+                        className="px-2.5 py-1.5 rounded-lg border flex items-center justify-between text-xs"
+                        style={{
+                          backgroundColor: "var(--bg-panel)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <span className="truncate pr-2">{draft.title}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleResumeDraft(draft.id)}
+                            className="text-[11px] font-semibold hover:underline"
+                            style={{ color: "var(--accent-primary)" }}
+                          >
+                            继续编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDraft(draft.id)}
+                            className="p-0.5 text-red-500 hover:opacity-80"
+                            title="删除暂存"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-between items-center pt-2 border-t" style={{ borderColor: "var(--border-subtle)" }}>
               <button

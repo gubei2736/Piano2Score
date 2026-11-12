@@ -391,3 +391,83 @@ def test_none_p_conf_grace_notes_regression(tmp_path: Path) -> None:
     _, result = requantize_from_state(state)
     assert len(result["notes_metadata"]) == 5
     assert all(isinstance(n["confidence"], float) for n in result["notes_metadata"])
+
+
+def test_stage_list_and_delete_job(tmp_path: Path) -> None:
+    """Verify job staging persistence, staged listing across restart, and clean deletion."""
+    from fastapi.testclient import TestClient
+    from backend.job_store import JobStore
+    from backend.pipeline.runner import requantize_from_state
+    from backend.server import create_app
+
+    token = "stage_delete_test_token"
+    store = JobStore(tmp_path)
+    beats = [i * 0.5 for i in range(9)]
+    state = {
+        "job_id": "job_stage1",
+        "status": "completed",
+        "title": "Stage Test Piece",
+        "audio_filename": "stage_test.wav",
+        "audio_path": str(tmp_path / "stage_test.wav"),
+        "wav_path": str(tmp_path / "decoded.wav"),
+        "duration_sec": 4.0,
+        "quantize_grid": "1/16",
+        "simplicity_mode": "standard",
+        "enable_pedal_clean": True,
+        "raw_notes": [
+            {"id": "n_1", "midi": 60, "t_on": 0.5, "t_off": 1.0, "velocity": 82, "p_conf": 0.9},
+            {"id": "n_2", "midi": 64, "t_on": 1.0, "t_off": 1.5, "velocity": 84, "p_conf": 0.9},
+        ],
+        "pedal_intervals": [],
+        "beats": beats,
+        "downbeats": [0.0, 2.0, 4.0],
+        "detected_key": "C Major",
+        "key_is_heuristic": True,
+        "detected_time_signature": "4/4",
+        "time_signature_is_heuristic": False,
+        "active_key": "C Major",
+        "active_time_signature": "4/4",
+        "patches_by_id": {},
+        "latest_result": {},
+    }
+    state, _ = requantize_from_state(state)
+    store.save_state_to_disk("job_stage1", state)
+
+    app = create_app(data_dir=tmp_path, auth_token=token)
+    with TestClient(app) as client:
+        # Initially empty staged list
+        r_empty = client.get("/api/v1/staged", headers={"X-P2S-Token": token})
+        assert r_empty.status_code == 200
+        assert r_empty.json()["items"] == []
+
+        # Stage job
+        r_stage = client.post("/api/v1/jobs/job_stage1/stage", headers={"X-P2S-Token": token})
+        assert r_stage.status_code == 200
+        assert r_stage.json()["staged"] is True
+
+        # Requantize preserves staged flag
+        r_req = client.post(
+            "/api/v1/jobs/job_stage1/requantize",
+            headers={"X-P2S-Token": token},
+            json={"override_key": "G Major", "note_patches": []},
+        )
+        assert r_req.status_code == 200
+        assert r_req.json()["detected_key"] == "G Major"
+
+        # List staged shows updated key
+        r_list = client.get("/api/v1/staged", headers={"X-P2S-Token": token})
+        assert r_list.status_code == 200
+        items = r_list.json()["items"]
+        assert len(items) == 1
+        assert items[0]["job_id"] == "job_stage1"
+        assert items[0]["result"]["detected_key"] == "G Major"
+
+        # Delete removes from memory, disk, and staged list
+        r_del = client.delete("/api/v1/jobs/job_stage1", headers={"X-P2S-Token": token})
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True
+
+        r_after = client.get("/api/v1/staged", headers={"X-P2S-Token": token})
+        assert r_after.status_code == 200
+        assert r_after.json()["items"] == []
+        assert not (tmp_path / "jobs" / "job_stage1").exists()

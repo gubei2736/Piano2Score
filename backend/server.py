@@ -275,6 +275,9 @@ def create_app(
             simplicity_mode=payload.simplicity_mode,
             note_patches=[p.model_dump() for p in payload.note_patches],
         )
+        if state.get("staged"):
+            next_state["staged"] = True
+            next_state["staged_at"] = time.time()
         store.save_state_to_disk(job_id, next_state)
         return result
 
@@ -303,6 +306,21 @@ def create_app(
             media_type="audio/midi",
             headers={"Content-Disposition": f'attachment; filename="{job_id}.mid"'},
         )
+
+    @app.post("/api/v1/jobs/{job_id}/stage")
+    def stage_job(job_id: str):
+        if not store.stage_job(job_id):
+            raise HTTPException(status_code=404, detail="Persisted job state not found")
+        return {"staged": True, "job_id": job_id}
+
+    @app.get("/api/v1/staged")
+    def list_staged_jobs():
+        return {"items": store.list_staged_jobs()}
+
+    @app.delete("/api/v1/jobs/{job_id}")
+    def delete_job(job_id: str):
+        deleted = store.delete_job(job_id)
+        return {"deleted": deleted, "job_id": job_id}
 
     return app
 

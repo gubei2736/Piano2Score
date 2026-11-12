@@ -1,0 +1,4 @@
+Salamander Grand Piano V3 (CC-BY 3.0)
+Author: Alexander Holm
+Sparse MP3 note set (A0..C8 every minor third) sourced from https://tonejs.github.io/audio/salamander/
+License: https://creativecommons.org/licenses/by/3.0/

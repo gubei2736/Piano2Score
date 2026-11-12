@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Minus, Plus, Sun, Trash2 } from "lucide-react";
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import type { NoteMetadata, NotePatch, TimeMapPoint } from "../types/api";
@@ -62,10 +62,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const loadedXmlRef = useRef<string>("");
+  const svgElRef = useRef<SVGSVGElement | null>(null);
 
   const [zoomPct, setZoomPct] = useState<number>(100);
-  const [committedZoomPct, setCommittedZoomPct] = useState<number>(100);
-  const [baseStageHeight, setBaseStageHeight] = useState<number>(0);
+  const [baseSvgSize, setBaseSvgSize] = useState<{ width: number; height: number } | null>(null);
   const [geometryVersion, setGeometryVersion] = useState<number>(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [cursorCoords, setCursorCoords] = useState<CursorCoords | null>(null);
@@ -95,16 +95,26 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     return num * (4.0 / den);
   }, [detectedTimeSignature]);
 
-  // Debounce OSMD SVG re-engraving while allowing instant 60fps CSS zoom preview
-  useEffect(() => {
-    if (zoomPct === committedZoomPct) return;
-    const timer = window.setTimeout(() => {
-      setCommittedZoomPct(zoomPct);
-    }, 160);
-    return () => window.clearTimeout(timer);
-  }, [zoomPct, committedZoomPct]);
+  // Apply crisp vector SVG zoom synchronously in < 0.5 ms without re-engraving OSMD
+  useLayoutEffect(() => {
+    const svgEl = svgElRef.current;
+    if (!svgEl || !baseSvgSize) return;
+    const scale = zoomPct / 100;
+    const scaledW = Math.round(baseSvgSize.width * scale);
+    const scaledH = Math.round(baseSvgSize.height * scale);
+    svgEl.style.width = `${scaledW}px`;
+    svgEl.style.height = `${scaledH}px`;
+    svgEl.style.maxWidth = "none";
+    svgEl.style.display = "block";
+    const pageDiv = svgEl.parentElement;
+    if (pageDiv) {
+      pageDiv.style.width = `${scaledW}px`;
+      pageDiv.style.height = `${scaledH}px`;
+      pageDiv.style.margin = "0";
+    }
+  }, [zoomPct, baseSvgSize, geometryVersion]);
 
-  // Alt + MouseWheel smooth zoom inside score viewport
+  // Alt + MouseWheel instant vector zoom inside score viewport
   useEffect(() => {
     const el = scrollWrapRef.current;
     if (!el) return;
@@ -123,7 +133,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     };
   }, []);
 
-  // Render MusicXML through OpenSheetMusicDisplay (skips XML reload when only zoom changes)
+  // Render MusicXML once at 100% scale; zooming purely scales the resulting SVG viewBox
   useEffect(() => {
     const container = osmdContainerRef.current;
     if (!container || !musicxmlContent) return;
@@ -170,12 +180,25 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         }
         const consumedCounts = new Map<string, number>();
 
-        osmd.Zoom = committedZoomPct / 100;
+        // Lock 100% engraving width so patches never reflow differently when zoomed
+        container.style.width = "896px";
+        const prevSvg = container.querySelector("svg") as SVGSVGElement | null;
+        if (prevSvg) {
+          prevSvg.style.width = "";
+          prevSvg.style.height = "";
+        }
+        const prevPage = container.querySelector("div[id^='osmdCanvasPage']") as HTMLElement | null;
+        if (prevPage) {
+          prevPage.style.width = "";
+          prevPage.style.height = "";
+        }
+
+        osmd.Zoom = 1.0;
         osmd.render();
+        container.style.width = "";
         if (cancelled) return;
 
-        // Walk GraphicalSheet to map measure geometry & attach SVG note interaction
-        const stageEl = stageRef.current;
+        // Walk GraphicalSheet at 100% scale to map measure geometry & attach SVG note interaction
         const measureGeo = new Map<
           number,
           {
@@ -187,25 +210,37 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           }
         >();
         const noteElMap = new Map<string, SVGGElement>();
+        const svgEl = container.querySelector("svg") as SVGSVGElement | null;
 
-        if (stageEl && osmd.GraphicSheet && osmd.GraphicSheet.MeasureList) {
-          const stageRect = stageEl.getBoundingClientRect();
-          const cssScale = stageEl.offsetWidth > 0 ? stageRect.width / stageEl.offsetWidth : 1;
-          const svgEl = container.querySelector("svg");
-          let svgOffsetX = container.offsetLeft;
-          let svgOffsetY = container.offsetTop;
-          let svgScaleX = committedZoomPct / 100;
-          let svgScaleY = committedZoomPct / 100;
-          if (svgEl) {
-            const svgRect = svgEl.getBoundingClientRect();
-            svgOffsetX = (svgRect.left - stageRect.left) / cssScale;
-            svgOffsetY = (svgRect.top - stageRect.top) / cssScale;
-            const vb = svgEl.viewBox?.baseVal;
-            if (vb && vb.width > 0 && vb.height > 0) {
-              svgScaleX = svgRect.width / cssScale / vb.width;
-              svgScaleY = svgRect.height / cssScale / vb.height;
-            }
+        if (svgEl && osmd.GraphicSheet && osmd.GraphicSheet.MeasureList) {
+          svgEl.style.width = "";
+          svgEl.style.height = "";
+          svgEl.style.maxWidth = "none";
+          svgEl.style.display = "block";
+
+          const vb = svgEl.viewBox?.baseVal;
+          const attrW = Number.parseFloat(svgEl.getAttribute("width") || "0");
+          const attrH = Number.parseFloat(svgEl.getAttribute("height") || "0");
+          const fallbackRect = svgEl.getBoundingClientRect();
+          const baseW = (vb && vb.width > 0 ? vb.width : attrW) || fallbackRect.width || 896;
+          const baseH = (vb && vb.height > 0 ? vb.height : attrH) || fallbackRect.height || 420;
+          svgEl.setAttribute("viewBox", `0 0 ${baseW} ${baseH}`);
+          svgEl.style.width = `${baseW}px`;
+          svgEl.style.height = `${baseH}px`;
+
+          const pageDiv = svgEl.parentElement;
+          if (pageDiv) {
+            pageDiv.style.width = `${baseW}px`;
+            pageDiv.style.height = `${baseH}px`;
+            pageDiv.style.margin = "0";
           }
+
+          svgElRef.current = svgEl;
+          setBaseSvgSize({ width: baseW, height: baseH });
+
+          const svgRect = svgEl.getBoundingClientRect();
+          const svgScaleX = vb && vb.width > 0 ? baseW / vb.width : 1;
+          const svgScaleY = vb && vb.height > 0 ? baseH / vb.height : 1;
 
           const mList = osmd.GraphicSheet.MeasureList;
 
@@ -247,15 +282,15 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     const headEl = (liveEl.querySelector(".vf-notehead") as Element | null) || liveEl;
                     const r = headEl.getBoundingClientRect();
                     if (r.width > 0 && r.height > 0) {
-                      const xCenter = (r.left + r.width * 0.5 - stageRect.left) / cssScale;
+                      const xCenter = r.left + r.width * 0.5 - svgRect.left;
                       const bucket = anchorBuckets.get(relKey);
                       if (bucket) {
                         bucket.push(xCenter);
                       } else {
                         anchorBuckets.set(relKey, [xCenter]);
                       }
-                      minTop = Math.min(minTop, (r.top - stageRect.top) / cssScale);
-                      maxBottom = Math.max(maxBottom, (r.bottom - stageRect.top) / cssScale);
+                      minTop = Math.min(minTop, r.top - svgRect.top);
+                      maxBottom = Math.max(maxBottom, r.bottom - svgRect.top);
                     }
 
                     const srcNote = gNote.sourceNote;
@@ -302,13 +337,13 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               }
             }
 
-            // Compute exact VexFlow stave barline & staff-top/bottom bounds
+            // Compute exact VexFlow stave barline & staff-top/bottom bounds at 100%
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const topVfStave = (topStaffMeasure as any)?.getVFStave?.();
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const bottomVfStave = (bottomStaffMeasure as any)?.getVFStave?.();
 
-            const unitPx = 10.0 * (committedZoomPct / 100);
+            const unitPx = 10.0;
             let staveNoteStartX: number;
             let staveEndBarX: number;
             let staveTopY: number;
@@ -319,32 +354,31 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 typeof topVfStave.getNoteStartX === "function"
                   ? topVfStave.getNoteStartX()
                   : topVfStave.getX() + 12;
-              staveNoteStartX = svgOffsetX + rawStart * svgScaleX;
-              staveEndBarX = svgOffsetX + (topVfStave.getX() + topVfStave.getWidth()) * svgScaleX;
+              staveNoteStartX = rawStart * svgScaleX;
+              staveEndBarX = (topVfStave.getX() + topVfStave.getWidth()) * svgScaleX;
               staveTopY =
                 typeof topVfStave.getYForLine === "function"
-                  ? svgOffsetY + topVfStave.getYForLine(0) * svgScaleY
-                  : svgOffsetY + topVfStave.getY() * svgScaleY;
+                  ? topVfStave.getYForLine(0) * svgScaleY
+                  : topVfStave.getY() * svgScaleY;
               const botStave =
                 bottomVfStave && typeof bottomVfStave.getYForLine === "function"
                   ? bottomVfStave
                   : topVfStave;
               staveBottomY =
                 typeof botStave.getYForLine === "function"
-                  ? svgOffsetY + botStave.getYForLine(4) * svgScaleY
+                  ? botStave.getYForLine(4) * svgScaleY
                   : staveTopY + 110;
             } else {
               const absX = topStaffMeasure.PositionAndShape.AbsolutePosition.x * unitPx;
               const beginW = (topStaffMeasure.beginInstructionsWidth || 0) * unitPx;
               const absW = topStaffMeasure.PositionAndShape.Size.width * unitPx;
-              staveNoteStartX = container.offsetLeft + absX + beginW;
-              staveEndBarX = container.offsetLeft + absX + Math.max(absW, 60);
-              staveTopY = container.offsetTop + topStaffMeasure.PositionAndShape.AbsolutePosition.y * unitPx;
+              staveNoteStartX = absX + beginW;
+              staveEndBarX = absX + Math.max(absW, 60);
+              staveTopY = topStaffMeasure.PositionAndShape.AbsolutePosition.y * unitPx;
               staveBottomY =
-                container.offsetTop +
                 (bottomStaffMeasure.PositionAndShape.AbsolutePosition.y +
                   bottomStaffMeasure.PositionAndShape.Size.height) *
-                  unitPx;
+                unitPx;
             }
 
             const anchors: Array<{ relQl: number; x: number }> = [];
@@ -362,7 +396,6 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               });
             }
 
-            // Guarantee strictly non-decreasing visual X across anchors
             for (let i = 1; i < anchors.length; i++) {
               if (anchors[i].x < anchors[i - 1].x) {
                 anchors[i].x = anchors[i - 1].x;
@@ -388,7 +421,6 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               anchors,
             });
           }
-          setBaseStageHeight(container.offsetHeight);
         }
         measureGeometryRef.current = measureGeo;
         noteElementMapRef.current = noteElMap;
@@ -405,7 +437,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [musicxmlContent, committedZoomPct, notesMetadata, barQl]);
+  }, [musicxmlContent, notesMetadata, barQl]);
 
   // Update playhead cursor cleanly using identical measure source as sidebar + per-beat OSMD anchors
   useEffect(() => {
@@ -455,20 +487,20 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     const geo = measureGeometryRef.current.get(currentMeasure);
     if (!wrap || !stageEl || !geo) return;
 
-    const previewScale = zoomPct / committedZoomPct;
+    const scale = zoomPct / 100;
     const stageTopInSheet = stageEl.offsetTop;
     const sheetTopInWrap = sheetRef.current?.offsetTop ?? 0;
-    const cursorTopInWrap = sheetTopInWrap + stageTopInSheet + geo.top * previewScale;
-    const cursorBottomInWrap = cursorTopInWrap + geo.height * previewScale;
+    const cursorTopInWrap = sheetTopInWrap + stageTopInSheet + geo.top * scale;
+    const cursorBottomInWrap = cursorTopInWrap + geo.height * scale;
 
     const viewTop = wrap.scrollTop;
     const viewBottom = viewTop + wrap.clientHeight;
     if (cursorTopInWrap < viewTop + 48 || cursorBottomInWrap > viewBottom - 48) {
       wrap.scrollTo({ top: Math.max(0, cursorTopInWrap - 96), behavior: "smooth" });
     }
-  }, [currentMeasure, geometryVersion, zoomPct, committedZoomPct]);
+  }, [currentMeasure, geometryVersion, zoomPct]);
 
-  // Position floating note action bar above selected note inside stageRef coordinate space
+  // Position floating note action bar above selected note inside scaled SVG coordinate space
   useEffect(() => {
     const stageEl = stageRef.current;
     if (!selectedNote || !stageEl) {
@@ -476,16 +508,16 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       return;
     }
     const stageRect = stageEl.getBoundingClientRect();
-    const cssScale = stageEl.offsetWidth > 0 ? stageRect.width / stageEl.offsetWidth : 1;
-    const stageW = stageEl.offsetWidth || 860;
+    const scale = zoomPct / 100;
+    const stageW = stageEl.offsetWidth || (baseSvgSize ? baseSvgSize.width * scale : 860);
 
     const svgEl = noteElementMapRef.current.get(selectedNote.id);
     if (svgEl) {
       const r = svgEl.getBoundingClientRect();
-      const rawX = (r.left - stageRect.left + r.width / 2) / cssScale;
-      const rawY = (r.top - stageRect.top) / cssScale - 52;
+      const rawX = r.left - stageRect.left + r.width / 2;
+      const rawY = r.top - stageRect.top - 52;
       setPopoverCoords({
-        x: Math.min(Math.max(150, rawX), stageW - 150),
+        x: Math.min(Math.max(150, rawX), Math.max(150, stageW - 150)),
         y: Math.max(8, rawY),
       });
       return;
@@ -493,15 +525,18 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     const geo = measureGeometryRef.current.get(selectedNote.measure);
     if (geo) {
       setPopoverCoords({
-        x: Math.min(Math.max(150, (geo.left + geo.right) / 2), stageW - 150),
-        y: Math.max(8, geo.top - 48),
+        x: Math.min(
+          Math.max(150, ((geo.left + geo.right) / 2) * scale),
+          Math.max(150, stageW - 150)
+        ),
+        y: Math.max(8, geo.top * scale - 48),
       });
     } else {
       setPopoverCoords({ x: 320, y: 80 });
     }
-  }, [selectedNote, geometryVersion]);
+  }, [selectedNote, geometryVersion, zoomPct, baseSvgSize]);
 
-  const previewScale = zoomPct / committedZoomPct;
+  const scale = zoomPct / 100;
 
   const tempoUnitSymbol = COMPOUND_METERS.has(detectedTimeSignature) ? "♩." : "♩";
 
@@ -586,7 +621,11 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       <div
         ref={sheetRef}
         onClick={(e) => e.stopPropagation()}
-        className={`score-sheet relative max-w-[960px] mx-auto rounded-xl px-8 py-7 min-h-[540px] ${
+        style={{
+          width: baseSvgSize ? `${Math.max(520, Math.round(baseSvgSize.width * scale + 64))}px` : undefined,
+          maxWidth: baseSvgSize ? "none" : "960px",
+        }}
+        className={`score-sheet relative mx-auto rounded-xl px-8 py-7 min-h-[540px] ${
           isDark && forceLightPaper ? "force-light-paper" : ""
         }`}
       >
@@ -609,21 +648,14 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           </div>
         </div>
 
-        {/* Zoomable Score Stage Wrapper */}
-        <div
-          style={{
-            minHeight:
-              baseStageHeight > 0 && previewScale !== 1
-                ? `${Math.round(baseStageHeight * previewScale)}px`
-                : undefined,
-          }}
-        >
+        {/* Zoomable Vector SVG Stage */}
+        <div>
           <div
             ref={stageRef}
             className="relative"
             style={{
-              transform: previewScale === 1 ? undefined : `scale(${previewScale})`,
-              transformOrigin: "top center",
+              width: baseSvgSize ? `${Math.round(baseSvgSize.width * scale)}px` : undefined,
+              height: baseSvgSize ? `${Math.round(baseSvgSize.height * scale)}px` : undefined,
             }}
           >
             {/* Floating Note Action Bar */}
@@ -699,9 +731,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               <div
                 className="no-print osmd-cursor-overlay absolute w-0.5 pointer-events-none z-10"
                 style={{
-                  left: `${cursorCoords.x}px`,
-                  top: `${cursorCoords.y}px`,
-                  height: `${cursorCoords.height}px`,
+                  left: `${cursorCoords.x * scale}px`,
+                  top: `${cursorCoords.y * scale}px`,
+                  height: `${cursorCoords.height * scale}px`,
                   backgroundColor: "var(--accent-primary)",
                 }}
               />
@@ -712,7 +744,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 五线谱渲染异常：{renderError}
               </div>
             ) : (
-              <div ref={osmdContainerRef} className="w-full min-h-[380px]" />
+              <div ref={osmdContainerRef} className="min-h-[240px]" />
             )}
           </div>
         </div>

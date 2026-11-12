@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import WaveSurfer from "wavesurfer.js";
 import type { NoteMetadata, PedalInterval, TimeMapPoint } from "../types/api";
-import { qlToSec } from "../utils/timeMap";
 
 interface AudioSyncStripProps {
   audioBlobUrl: string | null;
@@ -13,9 +12,7 @@ interface AudioSyncStripProps {
   timeMap: TimeMapPoint[];
   pedalIntervals: PedalInterval[];
   notesMetadata: NoteMetadata[];
-  totalMeasures: number;
   onSeekSec: (sec: number) => void;
-  onJumpMeasure: (measure: number) => void;
   onWavesurferReady: (ws: WaveSurfer | null) => void;
   onAudioTimeUpdate: (sec: number) => void;
   onAudioFinish: () => void;
@@ -31,9 +28,7 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
   timeMap,
   pedalIntervals,
   notesMetadata,
-  totalMeasures,
   onSeekSec,
-  onJumpMeasure,
   onWavesurferReady,
   onAudioTimeUpdate,
   onAudioFinish,
@@ -41,8 +36,6 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
   const wsContainerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
   const trackStripRef = useRef<HTMLDivElement | null>(null);
-  const measureRowRef = useRef<HTMLDivElement | null>(null);
-  const [stripWidth, setStripWidth] = useState<number>(800);
 
   // Always point WaveSurfer event handlers to latest callbacks (prevents stale isPlaying/channel closures)
   const callbacksRef = useRef({
@@ -57,20 +50,6 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
     onAudioFinish,
     onSeekSec,
   };
-
-  useEffect(() => {
-    const el = measureRowRef.current;
-    if (!el) return;
-    const updateWidth = () => {
-      const w = el.clientWidth;
-      if (w > 120) setStripWidth(w);
-    };
-    updateWidth();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   // Manage real Wavesurfer v7 instance when an audio blob is loaded
   useEffect(() => {
@@ -154,104 +133,6 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
     return 32.0;
   }, [durationSec, timeMap]);
 
-  // Compute non-overlapping measure markers & review badges along full timeline
-  const measureMarkers = useMemo(() => {
-    const firstSecByMeasure = new Map<number, number>();
-    for (const pt of timeMap) {
-      if (!firstSecByMeasure.has(pt.measure)) {
-        firstSecByMeasure.set(pt.measure, pt.sec);
-      }
-    }
-
-    const reviewIdxByMeasure = new Map<number, number>();
-    let seq = 0;
-    for (const n of notesMetadata) {
-      if (!n.deleted && n.needs_review) {
-        seq += 1;
-        if (!reviewIdxByMeasure.has(n.measure)) {
-          reviewIdxByMeasure.set(n.measure, seq);
-        }
-      }
-    }
-
-    const count = Math.max(1, totalMeasures);
-    // Estimate bar_ql from first two measure anchors in timeMap (defaults to 4.0)
-    let estBarQl = 4.0;
-    for (let i = 1; i < timeMap.length; i++) {
-      if (timeMap[i].measure > timeMap[0].measure) {
-        const diff = timeMap[i].ql - timeMap[0].ql;
-        if (diff > 0.5) estBarQl = diff / (timeMap[i].measure - timeMap[0].measure);
-        break;
-      }
-    }
-
-    interface MarkerItem {
-      measure: number;
-      leftPct: number;
-      xPx: number;
-      badge?: number;
-      align: "left" | "center" | "right";
-      showLabel: boolean;
-    }
-
-    const all: MarkerItem[] = [];
-    for (let m = 1; m <= count; m++) {
-      const mappedSec = firstSecByMeasure.get(m);
-      const sec =
-        mappedSec !== undefined
-          ? mappedSec
-          : timeMap.length > 0
-          ? Math.max(0, qlToSec((m - 1) * estBarQl, timeMap))
-          : ((m - 1) / count) * effectiveDuration;
-      const leftPct = Math.min(99.2, Math.max(0.5, (sec / effectiveDuration) * 100));
-      const align: "left" | "center" | "right" =
-        leftPct < 3.5 ? "left" : leftPct > 95.5 ? "right" : "center";
-      all.push({
-        measure: m,
-        leftPct,
-        xPx: (leftPct / 100) * stripWidth,
-        badge: reviewIdxByMeasure.get(m),
-        align,
-        showLabel: false,
-      });
-    }
-
-    // Priority order: review-badged measures first, then m.1 & last measure, then evenly spaced measures
-    const orderedCandidates: MarkerItem[] = [
-      ...all.filter((it) => Boolean(it.badge)),
-      ...all.filter((it) => !it.badge && (it.measure === 1 || it.measure === count)),
-      ...all.filter((it) => !it.badge && it.measure !== 1 && it.measure !== count),
-    ];
-
-    const occupied: Array<{ left: number; right: number }> = [];
-    const safeGap = 12;
-
-    for (const item of orderedCandidates) {
-      const labelStr = `m.${item.measure}${item.badge ? ` (#${item.badge})` : ""}`;
-      const estW = Math.max(28, labelStr.length * 6.5) + safeGap;
-      let spanLeft: number;
-      let spanRight: number;
-      if (item.align === "left") {
-        spanLeft = item.xPx;
-        spanRight = item.xPx + estW;
-      } else if (item.align === "right") {
-        spanLeft = item.xPx - estW;
-        spanRight = item.xPx;
-      } else {
-        spanLeft = item.xPx - estW / 2;
-        spanRight = item.xPx + estW / 2;
-      }
-
-      const collides = occupied.some((box) => !(spanRight <= box.left || spanLeft >= box.right));
-      if (!collides) {
-        item.showLabel = true;
-        occupied.push({ left: spanLeft, right: spanRight });
-      }
-    }
-
-    return all;
-  }, [timeMap, notesMetadata, totalMeasures, effectiveDuration, stripWidth]);
-
   // Synthetic pill bars when no Wavesurfer audio blob is loaded (e.g., initial showcase)
   const fallbackBars = useMemo(() => {
     const barCount = 72;
@@ -299,7 +180,7 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
 
   return (
     <section
-      className="no-print h-28 px-5 py-2.5 border-t flex flex-col justify-between shrink-0 select-none"
+      className="no-print h-24 px-5 py-2.5 border-t flex flex-col justify-between shrink-0 select-none"
       style={{
         backgroundColor: "var(--bg-panel)",
         borderColor: "var(--border-subtle)",
@@ -308,59 +189,11 @@ export const AudioSyncStrip: React.FC<AudioSyncStripProps> = ({
       {/* Top Caption Row */}
       <div className="flex items-center justify-between text-[11px]">
         <span style={{ color: "var(--ink-muted)" }}>
-          原曲声波与踏板对照轨 (点击任意小节可直接跳转试听)
+          原曲声波与踏板对照轨 (点击波纹可定位播放进度)
         </span>
         <span style={{ color: "var(--ink-muted)" }}>
           底部翡翠绿条 = 延音踏板区间（已自动切齐粘连音尾）
         </span>
-      </div>
-
-      {/* Measure Marker Row (collision-filtered labels + clickable measure ticks) */}
-      <div ref={measureRowRef} className="relative h-5 text-[10px] mono-num overflow-hidden">
-        {measureMarkers.map((mk) => {
-          const translateX =
-            mk.align === "left" ? "0%" : mk.align === "right" ? "-100%" : "-50%";
-          if (!mk.showLabel) {
-            return (
-              <button
-                key={mk.measure}
-                type="button"
-                title={`第 ${mk.measure} 小节${mk.badge ? ` (#${mk.badge} 待确认)` : ""}`}
-                onClick={() => onJumpMeasure(mk.measure)}
-                style={{
-                  left: `${mk.leftPct}%`,
-                  transform: "translateX(-50%)",
-                }}
-                className="absolute bottom-0 px-1 py-0.5 hover:opacity-100 opacity-75"
-              >
-                <span
-                  className="block w-0.5 rounded-full"
-                  style={{
-                    height: mk.badge ? "10px" : "6px",
-                    backgroundColor: mk.badge ? "var(--accent-amber)" : "var(--ink-muted)",
-                  }}
-                />
-              </button>
-            );
-          }
-          return (
-            <button
-              key={mk.measure}
-              type="button"
-              title={`点击跳转到第 ${mk.measure} 小节`}
-              onClick={() => onJumpMeasure(mk.measure)}
-              style={{
-                left: `${mk.leftPct}%`,
-                transform: `translateX(${translateX})`,
-                color: mk.badge ? "var(--accent-amber)" : "var(--ink-muted)",
-              }}
-              className="absolute top-0 hover:underline whitespace-nowrap font-medium leading-4"
-            >
-              m.{mk.measure}
-              {mk.badge ? ` (#${mk.badge})` : ""}
-            </button>
-          );
-        })}
       </div>
 
       {/* Waveform + Pedal Strip */}

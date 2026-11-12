@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -146,3 +148,48 @@ class JobStore:
             return None
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
+
+    def stage_job(self, job_id: str) -> bool:
+        rec = self.get_job(job_id)
+        state = rec.state if (rec is not None and rec.state is not None) else self.load_state_from_disk(job_id)
+        if state is None:
+            return False
+        state["staged"] = True
+        state["staged_at"] = time.time()
+        self.save_state_to_disk(job_id, state)
+        return True
+
+    def delete_job(self, job_id: str) -> bool:
+        safe_id = os.path.basename(job_id)
+        existed = False
+        with self._lock:
+            if safe_id in self._jobs:
+                del self._jobs[safe_id]
+                existed = True
+        job_path = self.jobs_root / safe_id
+        if job_path.exists():
+            shutil.rmtree(job_path, ignore_errors=True)
+            existed = True
+        return existed
+
+    def list_staged_jobs(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if not self.jobs_root.is_dir():
+            return items
+        for state_path in self.jobs_root.glob("*/events_state.json"):
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+                if data.get("staged") and data.get("latest_result"):
+                    items.append(
+                        {
+                            "job_id": data.get("job_id", state_path.parent.name),
+                            "title": data.get("audio_filename") or data.get("title") or state_path.parent.name,
+                            "staged_at": float(data.get("staged_at") or state_path.stat().st_mtime),
+                            "result": data["latest_result"],
+                            "patches_by_id": data.get("patches_by_id") or {},
+                        }
+                    )
+            except Exception:
+                continue
+        items.sort(key=lambda x: x["staged_at"], reverse=True)
+        return items

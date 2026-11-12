@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Check, Plus } from "lucide-react";
+import { BookmarkPlus, Check, Plus, RotateCcw, Trash2 } from "lucide-react";
 import type { NoteMetadata } from "../types/api";
 
 export interface WorkspaceTrackItem {
@@ -7,12 +7,26 @@ export interface WorkspaceTrackItem {
   title: string;
   subtitle?: string;
   isDemo?: boolean;
+  isStaged?: boolean;
+}
+
+export interface StagedDraftItem {
+  id: string;
+  title: string;
+  detectedKey: string;
+  detectedTimeSignature: string;
+  updatedAt: number;
 }
 
 interface WorkspaceSidebarProps {
   tracks: WorkspaceTrackItem[];
   activeTrackId: string;
   onSelectTrack: (id: string) => void;
+  onStageTrack: (id: string) => void;
+  onDeleteTrack: (id: string) => void;
+  stagedDrafts: StagedDraftItem[];
+  onResumeDraft: (id: string) => void;
+  onDeleteDraft: (id: string) => void;
   onOpenImport: () => void;
   notesMetadata: NoteMetadata[];
   totalMeasures: number;
@@ -32,12 +46,23 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   tracks,
   activeTrackId,
   onSelectTrack,
+  onStageTrack,
+  onDeleteTrack,
+  stagedDrafts,
+  onResumeDraft,
+  onDeleteDraft,
   onOpenImport,
   notesMetadata,
   totalMeasures,
   currentMeasure,
   onJumpMeasure,
 }) => {
+  const activeTrackItem = tracks.find((t) => t.id === activeTrackId) || null;
+  const openTrackIds = useMemo(() => new Set(tracks.map((t) => t.id)), [tracks]);
+  const closedStagedDrafts = useMemo(
+    () => stagedDrafts.filter((d) => !openTrackIds.has(d.id)),
+    [stagedDrafts, openTrackIds]
+  );
   const measureRows = useMemo<MeasureRow[]>(() => {
     const count = Math.max(1, totalMeasures);
     const pendingByMeasure = new Map<number, number>();
@@ -113,29 +138,132 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           {tracks.map((track) => {
             const isActive = track.id === activeTrackId;
             return (
-              <button
+              <div
                 key={track.id}
-                type="button"
-                onClick={() => onSelectTrack(track.id)}
-                className="w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between transition"
+                className="group rounded-lg text-xs flex items-center justify-between transition"
                 style={{
                   backgroundColor: isActive ? "var(--bg-paper)" : "transparent",
                   border: isActive ? "1px solid var(--border-subtle)" : "1px solid transparent",
-                  color: isActive ? "var(--ink-primary)" : "var(--ink-muted)",
-                  fontWeight: isActive ? 600 : 400,
                 }}
               >
-                <span className="truncate pr-2">{track.title}</span>
-                {isActive && (
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: "var(--accent-primary)" }}
-                  />
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectTrack(track.id)}
+                  className="flex-1 min-w-0 text-left px-2.5 py-2 flex items-center gap-1.5"
+                  style={{
+                    color: isActive ? "var(--ink-primary)" : "var(--ink-muted)",
+                    fontWeight: isActive ? 600 : 400,
+                  }}
+                >
+                  {isActive && (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: "var(--accent-primary)" }}
+                    />
+                  )}
+                  <span className="truncate">{track.title}</span>
+                </button>
+                <div className="flex items-center gap-1 pr-1.5 shrink-0">
+                  {track.isStaged && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px]"
+                      style={{
+                        backgroundColor: "rgba(44, 94, 79, 0.14)",
+                        color: "var(--accent-primary)",
+                      }}
+                    >
+                      已暂存
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid={`delete-track-${track.id}`}
+                    title={`删除曲目 ${track.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteTrack(track.id);
+                    }}
+                    className="p-1 rounded opacity-55 group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-500 transition"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
             );
           })}
         </div>
+
+        {activeTrackItem && (
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              data-testid="stage-active-track"
+              onClick={() => onStageTrack(activeTrackItem.id)}
+              title="保存当前校对进度以便以后继续编辑"
+              className="h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1 hover:opacity-85 transition"
+              style={{
+                backgroundColor: activeTrackItem.isStaged ? "rgba(44, 94, 79, 0.12)" : "var(--bg-paper)",
+                borderColor: activeTrackItem.isStaged ? "var(--accent-primary)" : "var(--border-subtle)",
+                color: activeTrackItem.isStaged ? "var(--accent-primary)" : "var(--ink-primary)",
+              }}
+            >
+              <BookmarkPlus className="w-3 h-3 shrink-0" />
+              {activeTrackItem.isStaged ? "更新暂存" : "暂存曲目"}
+            </button>
+            <button
+              type="button"
+              data-testid="delete-active-track"
+              onClick={() => onDeleteTrack(activeTrackItem.id)}
+              title="删除当前曲目及关联缓存"
+              className="h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1 text-red-600 dark:text-red-400 hover:bg-red-500/10 transition"
+              style={{
+                backgroundColor: "var(--bg-paper)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <Trash2 className="w-3 h-3 shrink-0" />
+              删除当前
+            </button>
+          </div>
+        )}
+
+        {closedStagedDrafts.length > 0 && (
+          <div className="mt-3 pt-2.5 border-t" style={{ borderColor: "var(--border-subtle)" }}>
+            <div className="text-[11px] font-medium mb-1.5" style={{ color: "var(--ink-muted)" }}>
+              暂存待续 ({closedStagedDrafts.length})
+            </div>
+            <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+              {closedStagedDrafts.map((draft) => (
+                <div
+                  key={draft.id}
+                  className="px-2 py-1.5 rounded-md border flex items-center justify-between gap-1 text-[11px]"
+                  style={{
+                    backgroundColor: "var(--bg-paper)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onResumeDraft(draft.id)}
+                    className="flex-1 min-w-0 text-left inline-flex items-center gap-1 hover:underline"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    <RotateCcw className="w-3 h-3 shrink-0" style={{ color: "var(--accent-primary)" }} />
+                    <span className="truncate">{draft.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="移除该暂存"
+                    onClick={() => onDeleteDraft(draft.id)}
+                    className="p-0.5 rounded opacity-60 hover:opacity-100 hover:text-red-500"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Middle: Measure Quick Jump */}

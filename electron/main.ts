@@ -203,14 +203,31 @@ async function startBackendSidecar(): Promise<BackendConfig> {
   }
 }
 
+function resolveAppIconPath(): string | undefined {
+  const appPath = app.getAppPath();
+  const candidates = [
+    path.join(appPath, "dist", "icon.png"),
+    path.join(appPath, "public", "icon.png"),
+    path.join(appPath, "build", "icon.png"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 function createWindow(): void {
   const isDark = nativeTheme.shouldUseDarkColors;
+  const appIcon = resolveAppIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1120,
     minHeight: 720,
     title: "Piano2Score - 纯钢琴音频转五线谱",
+    ...(appIcon ? { icon: appIcon } : {}),
     backgroundColor: isDark ? "#121211" : "#EFECE6",
     autoHideMenuBar: true,
     ...(process.platform === "win32" || process.platform === "linux"
