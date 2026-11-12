@@ -238,6 +238,77 @@ def test_step4_soft_tenth_span_and_ambiguous_review() -> None:
     assert by_id["amb"]["needs_review"] is True
 
 
+def test_step5_no_spurious_naturals_and_key_spelling() -> None:
+    import re
+
+    beats = [i * 0.5 for i in range(20)]
+    time_map, bpm = build_time_map(beats, "4/4", beats[::4])
+    sec_to_ql, _, _ = build_time_map_functions(time_map)
+
+    def _run_midis(midis: list[int], override_key: str) -> tuple[str, list[dict]]:
+        notes = [
+            {
+                "id": f"n_{idx}",
+                "midi": m,
+                "t_on": idx * 0.5,
+                "t_off": idx * 0.5 + 0.45,
+                "t_sym_off": idx * 0.5 + 0.45,
+                "hand": "right",
+                "p_conf": 0.99,
+            }
+            for idx, m in enumerate(midis)
+        ]
+        xml, _, meta, _ = build_musicxml_and_metadata(
+            notes=notes,
+            pedal_intervals=[],
+            sec_to_ql_fn=sec_to_ql,
+            time_signature="4/4",
+            average_bpm=bpm,
+            override_key=override_key,
+        )
+        return xml, meta
+
+    # 1. Pure diatonic scales across 4 measures must emit ZERO <accidental> tags
+    for kname, scale_midis in [
+        ("C Major", [60, 62, 64, 65, 67, 69, 71, 72, 71, 69, 67, 65, 64, 62, 60, 64]),
+        ("G Major", [67, 69, 71, 72, 74, 76, 78, 79, 78, 76, 74, 72, 71, 69, 67, 71]),
+        ("Eb Major", [63, 65, 67, 68, 70, 72, 74, 75, 70, 68, 67, 65, 63, 70, 63, 67]),
+    ]:
+        xml, meta = _run_midis(scale_midis, kname)
+        assert re.findall(r"<accidental>(.*?)</accidental>", xml) == []
+        if kname == "Eb Major":
+            # Metadata note names must follow flat key spelling, never sharp defaults
+            pitches = [m["pitch"] for m in meta]
+            assert "Eb4" in pitches and "Ab4" in pitches and "Bb4" in pitches
+            assert not any("#" in p for p in pitches)
+
+    # 2. Genuine chromatic inflection inside a bar still prints sharp + canceling natural,
+    #    without spilling spurious naturals into the next measure.
+    xml_chrom, _ = _run_midis([65, 66, 65, 64, 65, 64, 62, 60], "C Major")
+    measures = re.findall(r'<measure[^>]*number="(\d+)">(.*?)</measure>', xml_chrom, re.S)
+    m1_accs = re.findall(r"<accidental>(.*?)</accidental>", measures[0][1])
+    m2_accs = re.findall(r"<accidental>(.*?)</accidental>", measures[1][1])
+    assert m1_accs == ["sharp", "natural"]
+    assert m2_accs == []
+
+    # 3. Grace notes in Eb Major spell flats cleanly without spurious naturals
+    grace_notes = [
+        {"id": "g1", "midi": 70, "t_on": 0.45, "t_off": 0.49, "t_sym_off": 0.49, "hand": "right", "is_grace": True, "p_conf": 0.8},
+        {"id": "n1", "midi": 68, "t_on": 0.50, "t_off": 0.95, "t_sym_off": 0.95, "hand": "right", "is_grace": False, "p_conf": 0.99},
+        {"id": "n2", "midi": 67, "t_on": 2.00, "t_off": 2.45, "t_sym_off": 2.45, "hand": "right", "is_grace": False, "p_conf": 0.99},
+    ]
+    xml_grace, _, meta_grace, _ = build_musicxml_and_metadata(
+        notes=grace_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=sec_to_ql,
+        time_signature="4/4",
+        average_bpm=bpm,
+        override_key="Eb Major",
+    )
+    assert re.findall(r"<accidental>(.*?)</accidental>", xml_grace) == []
+    assert [m["pitch"] for m in meta_grace] == ["Bb4", "Ab4", "G4"]
+
+
 def test_step5_musicxml_pedal_and_performance_sla() -> None:
     # 120 bars of 4/4 (480 beats)
     beats = [i * 0.5 for i in range(481)]

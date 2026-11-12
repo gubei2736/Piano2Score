@@ -8,7 +8,7 @@ from collections import defaultdict
 from typing import Any, Callable, Optional
 
 import music21
-from music21 import chord, clef, expressions, key, meter, note, stream, tempo, tie
+from music21 import chord, clef, expressions, key, meter, note, pitch, stream, tempo, tie
 from music21.musicxml import m21ToXml
 import pretty_midi
 
@@ -74,16 +74,90 @@ def _snap_to_grid(val: float, grid_ql: float) -> float:
     return round(val / grid_ql) * grid_ql
 
 
+_NATURAL_PC_BY_STEP: dict[str, int] = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_WHITE_STEP_BY_PC: dict[int, str] = {v: k for k, v in _NATURAL_PC_BY_STEP.items()}
+_OCT4_MIDI_BY_STEP: dict[str, int] = {"C": 60, "D": 62, "E": 64, "F": 65, "G": 67, "A": 69, "B": 71}
+_FLAT_CHROMATIC_BY_PC: dict[int, tuple[str, int]] = {
+    1: ("D", -1),
+    3: ("E", -1),
+    6: ("G", -1),
+    8: ("A", -1),
+    10: ("B", -1),
+}
+_SHARP_CHROMATIC_BY_PC: dict[int, tuple[str, int]] = {
+    1: ("C", 1),
+    3: ("D", 1),
+    6: ("F", 1),
+    8: ("G", 1),
+    10: ("A", 1),
+}
+
+
+def _build_key_diatonic_map(key_obj: key.Key) -> dict[int, tuple[str, int]]:
+    """Map pitch-class 0..11 of key_obj's key signature to (step, alter)."""
+    step_alters: dict[str, int] = {s: 0 for s in _NATURAL_PC_BY_STEP}
+    for alt_pitch in key_obj.alteredPitches:
+        if alt_pitch.step in step_alters and alt_pitch.alter is not None:
+            step_alters[alt_pitch.step] = int(round(float(alt_pitch.alter)))
+    pc_map: dict[int, tuple[str, int]] = {}
+    for step, alter in step_alters.items():
+        pc = (_NATURAL_PC_BY_STEP[step] + alter) % 12
+        pc_map.setdefault(pc, (step, alter))
+    return pc_map
+
+
+def _spell_pitch_for_key(
+    midi_val: int,
+    key_obj: Optional[key.Key],
+    diatonic_map: Optional[dict[int, tuple[str, int]]] = None,
+) -> pitch.Pitch:
+    """Spell a MIDI note to match key_obj without attaching redundant Acc('natural') on white keys.
+
+    Note: music21.note.Note(int_midi) attaches an explicit Accidental('natural') to white keys
+    and defaults black keys to sharps regardless of key signature, causing spurious naturals from
+    measure 2 onward and sharp-vs-natural clashes in flat keys. Constructing explicit step/octave
+    pitches with accidental=None for natural notes keeps MusicXML engraving clean.
+    """
+    m_int = max(21, min(108, int(midi_val)))
+    pc = m_int % 12
+
+    if key_obj is not None:
+        dmap = diatonic_map if diatonic_map is not None else _build_key_diatonic_map(key_obj)
+        if pc in dmap:
+            step, alter = dmap[pc]
+        elif pc in _WHITE_STEP_BY_PC:
+            step, alter = _WHITE_STEP_BY_PC[pc], 0
+        else:
+            cmap = _FLAT_CHROMATIC_BY_PC if key_obj.sharps < 0 else _SHARP_CHROMATIC_BY_PC
+            step, alter = cmap[pc]
+    else:
+        if pc in _WHITE_STEP_BY_PC:
+            step, alter = _WHITE_STEP_BY_PC[pc], 0
+        else:
+            step, alter = _SHARP_CHROMATIC_BY_PC[pc]
+
+    base_oct4 = _OCT4_MIDI_BY_STEP[step]
+    octave = int(round((m_int - alter - base_oct4) / 12.0)) + 4
+    p = pitch.Pitch()
+    p.step = step
+    p.octave = octave
+    p.accidental = pitch.Accidental(alter) if alter != 0 else None
+    return p
+
+
 def _make_note_or_chord(
     pitches: list[int],
     dur_ql: float,
     tie_type: Optional[str] = None,
+    key_obj: Optional[key.Key] = None,
+    diatonic_map: Optional[dict[int, tuple[str, int]]] = None,
 ) -> note.NotRest:
     unique_pitches = sorted(set(pitches))
-    if len(unique_pitches) == 1:
-        el: note.NotRest = note.Note(unique_pitches[0])
+    spelled = [_spell_pitch_for_key(p, key_obj, diatonic_map) for p in unique_pitches]
+    if len(spelled) == 1:
+        el: note.NotRest = note.Note(spelled[0])
     else:
-        el = chord.Chord(unique_pitches)
+        el = chord.Chord(spelled)
     el.duration = music21.duration.Duration(dur_ql)
     if tie_type is not None:
         el.tie = tie.Tie(tie_type)
@@ -154,6 +228,8 @@ def _populate_hand_part(
     """Populate a treble or bass Part directly by measure to avoid slow auto-quantize."""
     measures: dict[int, stream.Measure] = {}
     spans_by_measure: dict[int, list[tuple[float, float]]] = defaultdict(list)
+
+    diatonic_map = _build_key_diatonic_map(key_obj)
 
     for m_idx in range(1, total_measures + 1):
         m = stream.Measure(number=m_idx)
@@ -231,7 +307,13 @@ def _populate_hand_part(
             else:
                 t_type = "continue"
 
-            el = _make_note_or_chord(pitches, seg_dur, tie_type=t_type)
+            el = _make_note_or_chord(
+                pitches,
+                seg_dur,
+                tie_type=t_type,
+                key_obj=key_obj,
+                diatonic_map=diatonic_map,
+            )
             measures[m_num].insert(offset_in_m, el)
             spans_by_measure[m_num].append((offset_in_m, offset_in_m + seg_dur))
 
@@ -243,7 +325,7 @@ def _populate_hand_part(
         m_num = int(q_on // bar_ql) + 1
         if 1 <= m_num <= total_measures:
             offset_in_m = round(q_on - (m_num - 1) * bar_ql, 6)
-            gn = note.Note(int(g["midi"]))
+            gn = note.Note(_spell_pitch_for_key(int(g["midi"]), key_obj, diatonic_map))
             gn.duration = music21.duration.Duration(0.5)
             gn = gn.getGrace()
             gn.duration.slash = True
@@ -275,6 +357,14 @@ def _populate_hand_part(
     for m_idx in range(1, total_measures + 1):
         _fill_measure_rests(measures[m_idx], bar_ql, spans_by_measure[m_idx])
         part.append(measures[m_idx])
+
+    # Recompute accidentals consistently across measures against the resolved key signature
+    part.makeAccidentals(
+        inPlace=True,
+        cautionaryPitchClass=False,
+        cautionaryNotImmediateRepeat=False,
+        overrideStatus=True,
+    )
 
 
 def build_musicxml_and_metadata(
@@ -376,6 +466,13 @@ def build_musicxml_and_metadata(
     else:
         resolved_key = estimate_key_signature(active_notes)
         key_obj = parse_key_string(resolved_key)
+
+    # Align displayed pitch spelling (e.g. Bb4 instead of A#4 in Eb Major) with resolved key
+    diatonic_map = _build_key_diatonic_map(key_obj)
+    for enr, meta in zip(active_notes, notes_metadata):
+        spelled_name = _spell_pitch_for_key(int(enr["midi"]), key_obj, diatonic_map).nameWithOctave.replace("-", "b")
+        enr["pitch"] = spelled_name
+        meta["pitch"] = spelled_name
 
     max_end_ql = max(
         [n["onset_ql"] + max(n["duration_ql"], grid_ql) for n in active_notes] or [bar_ql]
