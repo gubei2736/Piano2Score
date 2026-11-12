@@ -72,6 +72,7 @@ export interface JobResultResponse {
   detected_time_signature: string;
   time_signature_is_heuristic: boolean;
   average_bpm: number;
+  base_bpm?: number;
   acc_confidence_estimate: number;
   musicxml_content: string;
   time_map: TimeMapPoint[];
@@ -80,6 +81,9 @@ export interface JobResultResponse {
   audio_url?: string;
   simplicity_mode?: SimplicityMode;
   duration_sec?: number;
+  patches_by_id?: Record<string, NotePatch>;
+  revision?: number;
+  updated_at?: number;
 }
 
 export interface NotePatch {
@@ -95,6 +99,8 @@ export interface RequantizeRequest {
   override_key?: string;
   override_time_signature?: string;
   simplicity_mode?: SimplicityMode;
+  override_bpm?: number;
+  reset_bpm?: boolean;
   note_patches?: NotePatch[];
 }
 
@@ -105,12 +111,16 @@ export interface RequantizeResponse {
   detected_time_signature: string;
   time_signature_is_heuristic: boolean;
   average_bpm: number;
+  base_bpm?: number;
   acc_confidence_estimate: number;
   musicxml_content: string;
   time_map: TimeMapPoint[];
   pedal_intervals: PedalInterval[];
   notes_metadata: NoteMetadata[];
   simplicity_mode?: SimplicityMode;
+  patches_by_id?: Record<string, NotePatch>;
+  revision?: number;
+  updated_at?: number;
 }
 
 export interface BackendConfig {

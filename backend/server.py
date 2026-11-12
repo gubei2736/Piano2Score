@@ -6,19 +6,21 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import socket
 import threading
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import psutil
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -27,6 +29,7 @@ from sse_starlette.sse import EventSourceResponse
 from backend.job_store import JobStore
 from backend.pipeline.runner import (
     export_job_midi_from_state,
+    extract_agent_reviews_context,
     requantize_from_state,
     run_full_pipeline,
 )
@@ -54,16 +57,45 @@ class RequantizePayload(BaseModel):
     override_key: Optional[str] = None
     override_time_signature: Optional[str] = None
     simplicity_mode: Optional[str] = None
+    override_bpm: Optional[float] = Field(default=None, ge=24.0, le=300.0)
+    reset_bpm: bool = False
     note_patches: list[NotePatchPayload] = Field(default_factory=list)
 
 
-def _start_parent_watchdog(parent_pid: int) -> None:
+class AgentReviewDecisionPayload(BaseModel):
+    id: str
+    action: Optional[Literal["accept", "delete", "set_hand", "transpose", "keep_grace", "patch"]] = None
+    hand: Optional[Literal["right", "left"]] = None
+    midi_offset: Optional[int] = Field(default=None, ge=-36, le=36)
+    deleted: Optional[bool] = None
+    keep_grace: Optional[bool] = None
+    accept_review: Optional[bool] = None
+
+
+class AgentReviewResolvePayload(BaseModel):
+    expected_revision: Optional[int] = None
+    decisions: list[AgentReviewDecisionPayload] = Field(default_factory=list)
+
+
+def _cleanup_agent_endpoint_file(data_dir: Optional[str | Path]) -> None:
+    if not data_dir:
+        return
+    try:
+        p = Path(data_dir) / "runtime" / "agent_api.json"
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _start_parent_watchdog(parent_pid: int, data_dir: Optional[str | Path] = None) -> None:
     """Terminate sidecar immediately if Electron parent exits or PID is reused."""
     if parent_pid <= 0:
         return
     try:
         expected_create_time = psutil.Process(parent_pid).create_time()
     except psutil.Error:
+        _cleanup_agent_endpoint_file(data_dir)
         os._exit(0)
         return
 
@@ -72,11 +104,14 @@ def _start_parent_watchdog(parent_pid: int) -> None:
             time.sleep(2.0)
             try:
                 if not psutil.pid_exists(parent_pid):
+                    _cleanup_agent_endpoint_file(data_dir)
                     os._exit(0)
                 curr_create_time = psutil.Process(parent_pid).create_time()
                 if abs(curr_create_time - expected_create_time) > 1.0:
+                    _cleanup_agent_endpoint_file(data_dir)
                     os._exit(0)
             except psutil.Error:
+                _cleanup_agent_endpoint_file(data_dir)
                 os._exit(0)
 
     t = threading.Thread(target=_watch, name="p2s-parent-watchdog", daemon=True)
@@ -262,6 +297,127 @@ def create_app(
             raise HTTPException(status_code=409, detail="Job not completed yet")
         return rec.result
 
+    @app.get("/api/v1/jobs")
+    def list_jobs():
+        return {"items": store.list_jobs()}
+
+    @app.get("/api/v1/agent/events")
+    async def stream_agent_events(request: Request):
+        q = store.subscribe_global()
+
+        async def event_generator():
+            try:
+                yield {"event": "connected", "data": json.dumps({"status": "ok"})}
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield {
+                            "event": evt["event"],
+                            "data": json.dumps(evt["data"], ensure_ascii=False),
+                        }
+                    except asyncio.TimeoutError:
+                        yield {"event": "ping", "data": "{}"}
+            finally:
+                store.unsubscribe_global(q)
+
+        return EventSourceResponse(event_generator())
+
+    @app.get("/api/v1/jobs/{job_id}/reviews")
+    def get_job_reviews(
+        job_id: str,
+        context_measures: int = Query(default=1, ge=0, le=4),
+        include_resolved: bool = Query(default=False),
+    ):
+        rec = store.get_job(job_id)
+        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Persisted job state not found")
+        return extract_agent_reviews_context(
+            state=state,
+            context_measures=context_measures,
+            include_resolved=include_resolved,
+        )
+
+    @app.post("/api/v1/jobs/{job_id}/reviews/resolve")
+    def resolve_job_reviews(job_id: str, payload: AgentReviewResolvePayload):
+        rec = store.get_job(job_id)
+        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Persisted job state not found")
+
+        current_rev = int(state.get("revision") or 1)
+        if payload.expected_revision is not None and current_rev != payload.expected_revision:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Revision conflict: expected {payload.expected_revision}, current {current_rev}",
+            )
+
+        existing_patches = state.get("patches_by_id") or {}
+        resolved_patches: list[dict[str, Any]] = []
+        for d in payload.decisions:
+            prev = existing_patches.get(d.id, {})
+            patch: dict[str, Any] = {"id": d.id}
+            act = d.action
+            if act == "delete" or d.deleted is True:
+                patch["deleted"] = True
+            elif d.deleted is False:
+                patch["deleted"] = False
+
+            if act == "set_hand":
+                if d.hand not in {"left", "right"}:
+                    raise HTTPException(status_code=422, detail=f"hand is required for action=set_hand ({d.id})")
+                patch["hand"] = d.hand
+            elif d.hand in {"left", "right"}:
+                patch["hand"] = d.hand
+
+            if act == "transpose":
+                if d.midi_offset is None:
+                    raise HTTPException(status_code=422, detail=f"midi_offset is required for action=transpose ({d.id})")
+                patch["midi_offset"] = int(prev.get("midi_offset", 0)) + int(d.midi_offset)
+            elif d.midi_offset is not None:
+                patch["midi_offset"] = int(prev.get("midi_offset", 0)) + int(d.midi_offset)
+
+            if act == "keep_grace" or d.keep_grace is True:
+                patch["keep_grace"] = True
+            elif d.keep_grace is False:
+                patch["keep_grace"] = False
+
+            patch["accept_review"] = False if d.accept_review is False else True
+            resolved_patches.append(patch)
+
+        next_state, result = requantize_from_state(
+            state=state,
+            note_patches=resolved_patches,
+        )
+        if state.get("staged"):
+            next_state["staged"] = True
+            next_state["staged_at"] = time.time()
+        store.save_state_to_disk(job_id, next_state)
+
+        pending_count = sum(
+            1
+            for n in result.get("notes_metadata", [])
+            if not n.get("deleted", False) and n.get("needs_review")
+        )
+        store.publish_global(
+            "job_updated",
+            {
+                "job_id": job_id,
+                "revision": next_state.get("revision"),
+                "updated_at": next_state.get("updated_at"),
+                "pending_review_count": pending_count,
+                "source": "agent_resolve",
+                "resolved_count": len(resolved_patches),
+            },
+        )
+        return {
+            **result,
+            "resolved_count": len(resolved_patches),
+            "pending_review_count": pending_count,
+        }
+
     @app.post("/api/v1/jobs/{job_id}/requantize")
     def requantize(job_id: str, payload: RequantizePayload):
         rec = store.get_job(job_id)
@@ -274,12 +430,29 @@ def create_app(
             override_key=payload.override_key,
             override_time_signature=payload.override_time_signature,
             simplicity_mode=payload.simplicity_mode,
+            override_bpm=payload.override_bpm,
+            reset_bpm=payload.reset_bpm,
             note_patches=[p.model_dump() for p in payload.note_patches],
         )
         if state.get("staged"):
             next_state["staged"] = True
             next_state["staged_at"] = time.time()
         store.save_state_to_disk(job_id, next_state)
+        pending_count = sum(
+            1
+            for n in result.get("notes_metadata", [])
+            if not n.get("deleted", False) and n.get("needs_review")
+        )
+        store.publish_global(
+            "job_updated",
+            {
+                "job_id": job_id,
+                "revision": next_state.get("revision"),
+                "updated_at": next_state.get("updated_at"),
+                "pending_review_count": pending_count,
+                "source": "requantize",
+            },
+        )
         return result
 
     @app.get("/api/v1/jobs/{job_id}/audio")
@@ -294,6 +467,59 @@ def create_app(
         if src_path.is_file():
             return FileResponse(str(src_path))
         raise HTTPException(status_code=404, detail="Audio file not found")
+
+    @app.get("/api/v1/jobs/{job_id}/audio/slice")
+    def get_audio_slice(
+        job_id: str,
+        start_sec: float = Query(default=0.0, ge=0.0),
+        end_sec: float = Query(default=5.0, gt=0.0),
+    ):
+        import numpy as np
+        import scipy.io.wavfile as wavfile
+
+        rec = store.get_job(job_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        wav_path = Path(rec.wav_path) if rec.wav_path else store.job_dir(job_id) / "decoded.wav"
+        if not wav_path.is_file():
+            raise HTTPException(status_code=404, detail="Decoded WAV audio file not found")
+
+        framerate, data = wavfile.read(str(wav_path), mmap=True)
+        nframes = int(data.shape[0]) if hasattr(data, "shape") else len(data)
+        if nframes <= 0 or framerate <= 0:
+            raise HTTPException(status_code=404, detail="Audio file has zero frames")
+
+        clamped_end = min(end_sec, start_sec + 20.0)
+        if clamped_end <= start_sec:
+            clamped_end = min(nframes / float(framerate), start_sec + 1.0)
+        start_frame = min(nframes - 1, max(0, int(round(start_sec * framerate))))
+        end_frame = min(nframes, max(start_frame + 1, int(round(clamped_end * framerate))))
+
+        seg = np.asarray(data[start_frame:end_frame])
+        if np.issubdtype(seg.dtype, np.floating):
+            pcm16 = np.clip(seg * 32767.0, -32768.0, 32767.0).astype("<i2")
+        elif seg.dtype == np.int16:
+            pcm16 = seg.astype("<i2", copy=False)
+        elif seg.dtype == np.int32:
+            pcm16 = (seg >> 16).astype("<i2")
+        elif seg.dtype == np.uint8:
+            pcm16 = ((seg.astype(np.int16) - 128) << 8).astype("<i2")
+        else:
+            pcm16 = seg.astype("<i2")
+
+        nchannels = 1 if pcm16.ndim == 1 else int(pcm16.shape[1])
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as out_wf:
+            out_wf.setnchannels(nchannels)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(int(framerate))
+            out_wf.writeframes(pcm16.tobytes())
+
+        return Response(
+            content=buf.getvalue(),
+            media_type="audio/wav",
+            headers={"Content-Disposition": f'inline; filename="{job_id}_slice.wav"'},
+        )
 
     @app.get("/api/v1/jobs/{job_id}/midi")
     def get_midi(job_id: str):
@@ -339,7 +565,7 @@ def main() -> None:
     if not auth_token:
         raise RuntimeError("P2S_AUTH_TOKEN environment variable is required.")
 
-    _start_parent_watchdog(args.parent_pid)
+    _start_parent_watchdog(args.parent_pid, args.data_dir)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind((args.host, args.port))

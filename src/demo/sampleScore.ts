@@ -133,8 +133,10 @@ export const DEMO_JOB_RESULT: JobResultResponse = {
   detected_time_signature: "12/8",
   time_signature_is_heuristic: false,
   average_bpm: 66.0,
+  base_bpm: 66.0,
   acc_confidence_estimate: 0.982,
   simplicity_mode: "standard",
+  revision: 1,
   duration_sec: 16.0,
   musicxml_content: DEMO_MUSICXML,
   time_map: [

@@ -24,6 +24,7 @@ class JobRecord:
     simplicity_mode: str = "standard"
     enable_pedal_clean: bool = True
     error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
     progress_history: list[dict[str, Any]] = field(default_factory=list)
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     state: Optional[dict[str, Any]] = None
@@ -39,6 +40,7 @@ class JobStore:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._jobs: dict[str, JobRecord] = {}
+        self._global_subscribers: list[asyncio.Queue] = []
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -125,6 +127,25 @@ class JobStore:
             if rec is not None and q in rec.subscribers:
                 rec.subscribers.remove(q)
 
+    def publish_global(self, event_name: str, data: dict[str, Any]) -> None:
+        payload = {"event": event_name, "data": data}
+        with self._lock:
+            subs = list(self._global_subscribers)
+        if self._loop is not None and not self._loop.is_closed():
+            for q in subs:
+                self._loop.call_soon_threadsafe(q.put_nowait, payload)
+
+    def subscribe_global(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        with self._lock:
+            self._global_subscribers.append(q)
+        return q
+
+    def unsubscribe_global(self, q: asyncio.Queue) -> None:
+        with self._lock:
+            if q in self._global_subscribers:
+                self._global_subscribers.remove(q)
+
     def save_state_to_disk(self, job_id: str, state: dict[str, Any]) -> Path:
         path = self.state_file(job_id)
         tmp_path = path.with_suffix(".json.tmp")
@@ -193,3 +214,72 @@ class JobStore:
                 continue
         items.sort(key=lambda x: x["staged_at"], reverse=True)
         return items
+
+    @staticmethod
+    def _summarize_state(
+        job_id: str,
+        status: str,
+        state: Optional[dict[str, Any]],
+        result: Optional[dict[str, Any]],
+        fallback_ts: float,
+    ) -> dict[str, Any]:
+        latest = result or (state.get("latest_result") if state else None) or {}
+        notes_meta = latest.get("notes_metadata") or []
+        active_notes = [n for n in notes_meta if not n.get("deleted", False)]
+        pending_count = sum(1 for n in active_notes if n.get("needs_review"))
+        updated_at = float(
+            (state or {}).get("updated_at")
+            or latest.get("updated_at")
+            or (state or {}).get("staged_at")
+            or fallback_ts
+        )
+        return {
+            "job_id": job_id,
+            "status": status,
+            "title": latest.get("title") or (state or {}).get("title") or job_id,
+            "audio_filename": latest.get("audio_filename") or (state or {}).get("audio_filename") or "",
+            "staged": bool((state or {}).get("staged", False)),
+            "detected_key": latest.get("detected_key"),
+            "detected_time_signature": latest.get("detected_time_signature"),
+            "average_bpm": latest.get("average_bpm"),
+            "base_bpm": latest.get("base_bpm") or (state or {}).get("base_bpm") or latest.get("average_bpm"),
+            "total_notes": len(active_notes),
+            "pending_review_count": pending_count,
+            "revision": int((state or {}).get("revision") or latest.get("revision") or 1),
+            "updated_at": round(updated_at, 3),
+        }
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        summaries: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            records = list(self._jobs.items())
+        for job_id, rec in records:
+            summaries[job_id] = self._summarize_state(
+                job_id=job_id,
+                status=rec.status,
+                state=rec.state,
+                result=rec.result,
+                fallback_ts=rec.created_at,
+            )
+
+        if self.jobs_root.is_dir():
+            for state_path in self.jobs_root.glob("*/events_state.json"):
+                try:
+                    jid = state_path.parent.name
+                    if jid in summaries:
+                        continue
+                    data = json.loads(state_path.read_text(encoding="utf-8"))
+                    job_id = str(data.get("job_id") or jid)
+                    summaries[job_id] = self._summarize_state(
+                        job_id=job_id,
+                        status=str(data.get("status") or "completed"),
+                        state=data,
+                        result=data.get("latest_result"),
+                        fallback_ts=state_path.stat().st_mtime,
+                    )
+                except Exception:
+                    continue
+
+        out = list(summaries.values())
+        out.sort(key=lambda x: x["updated_at"], reverse=True)
+        return out

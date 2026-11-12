@@ -162,6 +162,11 @@ export function App(): React.ReactElement {
   const toastTimerRef = useRef<number | null>(null);
   const isPlayingRef = useRef<boolean>(false);
   isPlayingRef.current = isPlaying;
+  const tracksRef = useRef<Record<string, TrackState>>(tracks);
+  tracksRef.current = tracks;
+  const activeTrackIdRef = useRef<string>(activeTrackId);
+  activeTrackIdRef.current = activeTrackId;
+  const lastHandledRevisionRef = useRef<Record<string, number>>({});
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -238,8 +243,106 @@ export function App(): React.ReactElement {
     window.piano2score?.setTheme?.(isDark).catch(() => {});
   }, [isDark]);
 
+  // Live SSE sync when external Agents or tools modify persisted job reviews/settings
+  useEffect(() => {
+    if (!backendConfig) return;
+    const url = `${backendConfig.baseUrl}/api/v1/agent/events?token=${encodeURIComponent(backendConfig.token)}`;
+    const es = new EventSource(url);
+
+    const onJobUpdated = async (rawEv: Event) => {
+      const ev = rawEv as MessageEvent;
+      try {
+        const info = JSON.parse(ev.data) as {
+          job_id?: string;
+          revision?: number;
+          source?: string;
+          resolved_count?: number;
+        };
+        const jobId = info.job_id;
+        if (!jobId) return;
+        const rev = typeof info.revision === "number" ? info.revision : 0;
+        const seenRev = lastHandledRevisionRef.current[jobId] ?? 0;
+        if (rev > 0 && rev <= seenRev) return;
+
+        const resp = await fetch(`${backendConfig.baseUrl}/api/v1/jobs/${jobId}/result`, {
+          headers: { "X-P2S-Token": backendConfig.token },
+        });
+        if (!resp.ok) return;
+        const freshResult = (await resp.json()) as JobResultResponse;
+        lastHandledRevisionRef.current[jobId] = freshResult.revision ?? rev;
+
+        const hadInTracks = Boolean(tracksRef.current[jobId]);
+        if (hadInTracks) {
+          setTracks((prev) => {
+            const existing = prev[jobId];
+            if (!existing) return prev;
+            return {
+              ...prev,
+              [jobId]: {
+                ...existing,
+                result: freshResult,
+                patchesById: freshResult.patches_by_id || existing.patchesById,
+              },
+            };
+          });
+        }
+
+        setStagedDraftsMap((prev) => {
+          const draft = prev[jobId];
+          if (!draft) return prev;
+          const next = {
+            ...prev,
+            [jobId]: {
+              ...draft,
+              updatedAt: Date.now(),
+              result: freshResult,
+              patchesById: freshResult.patches_by_id || draft.patchesById,
+            },
+          };
+          persistLocalStagedDrafts(next);
+          return next;
+        });
+
+        if (activeTrackIdRef.current === jobId) {
+          setSelectedNote((prevNote) => {
+            if (!prevNote) return prevNote;
+            const refreshed = freshResult.notes_metadata.find((n) => n.id === prevNote.id) || null;
+            return refreshed && !refreshed.deleted ? refreshed : null;
+          });
+        }
+
+        if (hadInTracks && info.source === "agent_resolve") {
+          const countTxt =
+            typeof info.resolved_count === "number" ? `（已处理 ${info.resolved_count} 个音符）` : "";
+          showToast(`外部 Agent 已完成校对${countTxt}，谱面已实时同步`);
+        }
+      } catch {
+        // ignore transient SSE refresh failures
+      }
+    };
+
+    es.addEventListener("job_updated", onJobUpdated);
+    return () => {
+      es.removeEventListener("job_updated", onJobUpdated);
+      es.close();
+    };
+  }, [backendConfig, showToast]);
+
   const activeTrack = activeTrackId ? tracks[activeTrackId] : undefined;
   const activeResult = activeTrack?.result;
+
+  const tempoMultiplier = useMemo(() => {
+    if (!activeResult) return 1.0;
+    const base = activeResult.base_bpm || activeResult.average_bpm || 0;
+    const target = activeResult.average_bpm || 0;
+    if (base <= 1 || target <= 1) return 1.0;
+    return Math.max(0.25, Math.min(4.0, target / base));
+  }, [activeResult?.average_bpm, activeResult?.base_bpm]);
+
+  const effectivePlaybackRate = useMemo(
+    () => Math.max(0.25, Math.min(4.0, playbackRate * tempoMultiplier)),
+    [playbackRate, tempoMultiplier]
+  );
 
   const sidebarTracks: WorkspaceTrackItem[] = useMemo(
     () =>
@@ -421,8 +524,8 @@ export function App(): React.ReactElement {
         fallbackSynthRef.current = fallbackSynth;
       }
 
-      const bpm = Math.max(20, activeResult.average_bpm || 80);
-      const secPerQl = 60.0 / (bpm * playbackRate);
+      const baseBpm = Math.max(20, activeResult.base_bpm || activeResult.average_bpm || 80);
+      const secPerQl = 60.0 / (baseBpm * effectivePlaybackRate);
 
       for (const n of activeResult.notes_metadata) {
         if (n.deleted || playedNotesRef.current.has(n.id)) continue;
@@ -430,7 +533,7 @@ export function App(): React.ReactElement {
           playedNotesRef.current.add(n.id);
           const sustainedAudioSec = sustainedAudioDurationMap.get(n.id);
           const durSec = sustainedAudioSec !== undefined
-            ? Math.max(0.10, sustainedAudioSec / playbackRate)
+            ? Math.max(0.10, sustainedAudioSec / effectivePlaybackRate)
             : Math.max(0.10, Math.min(2.6, (n.duration_ql || 0.5) * secPerQl));
           const velocity = n.is_grace ? 0.55 : 0.85;
           try {
@@ -447,7 +550,7 @@ export function App(): React.ReactElement {
         }
       }
     },
-    [activeResult, channel, playbackRate, ensureSamplerInstance, sustainedAudioDurationMap]
+    [activeResult, channel, effectivePlaybackRate, ensureSamplerInstance, sustainedAudioDurationMap]
   );
 
   // Unified 60fps playback loop: polls WaveSurfer for real audio OR advances clock in demo mode
@@ -485,7 +588,7 @@ export function App(): React.ReactElement {
         }
       } else {
         const prev = lastSynthSecRef.current;
-        const next = playheadSecRef.current + dt * playbackRate;
+        const next = playheadSecRef.current + dt * effectivePlaybackRate;
         playheadSecRef.current = next;
         lastSynthSecRef.current = next;
         triggerScoreAudioWindow(prev, next);
@@ -511,7 +614,7 @@ export function App(): React.ReactElement {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, activeTrack?.audioBlobUrl, activeResult, playbackRate, effectiveDurationSec, triggerScoreAudioWindow]);
+  }, [isPlaying, activeTrack?.audioBlobUrl, activeResult, effectivePlaybackRate, effectiveDurationSec, triggerScoreAudioWindow]);
 
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
 
@@ -1118,11 +1221,19 @@ export function App(): React.ReactElement {
           needs_review: false,
         };
       });
+      const baseBpm = activeResult.base_bpm ?? activeResult.average_bpm;
+      const nextBpm = req.reset_bpm
+        ? baseBpm
+        : typeof req.override_bpm === "number"
+          ? Math.round(Math.max(24, Math.min(300, req.override_bpm)) * 10) / 10
+          : activeResult.average_bpm;
       const updatedResult: JobResultResponse = {
         ...activeResult,
         detected_key: req.override_key ?? activeResult.detected_key,
         detected_time_signature:
           req.override_time_signature ?? activeResult.detected_time_signature,
+        average_bpm: nextBpm,
+        base_bpm: baseBpm,
         simplicity_mode: targetSimplicity,
         musicxml_content: activeTrack.isDemo
           ? targetSimplicity === "simplified"
@@ -1130,6 +1241,7 @@ export function App(): React.ReactElement {
             : DEMO_MUSICXML
           : activeResult.musicxml_content,
         notes_metadata: updatedNotes,
+        revision: (activeResult.revision ?? 1) + 1,
       };
       setTracks((prev) => ({
         ...prev,
@@ -1163,6 +1275,8 @@ export function App(): React.ReactElement {
         override_time_signature:
           req.override_time_signature ?? activeResult.detected_time_signature,
         simplicity_mode: req.simplicity_mode ?? activeResult.simplicity_mode ?? "standard",
+        ...(typeof req.override_bpm === "number" ? { override_bpm: req.override_bpm } : {}),
+        ...(req.reset_bpm ? { reset_bpm: true } : {}),
         note_patches: Object.values(nextPatches),
       };
 
@@ -1181,16 +1295,20 @@ export function App(): React.ReactElement {
         throw new Error(`重排失败 (${resp.status})`);
       }
       const data = (await resp.json()) as RequantizeResponse;
+      if (typeof data.revision === "number") {
+        lastHandledRevisionRef.current[activeTrack.id] = data.revision;
+      }
       const updatedResult: JobResultResponse = {
         ...activeResult,
         ...data,
       };
+      const syncedPatches = data.patches_by_id ?? nextPatches;
       setTracks((prev) => ({
         ...prev,
         [activeTrack.id]: {
           ...activeTrack,
           result: updatedResult,
-          patchesById: nextPatches,
+          patchesById: syncedPatches,
         },
       }));
       if (stagedDraftsMap[activeTrack.id]) {
@@ -1198,7 +1316,7 @@ export function App(): React.ReactElement {
           activeTrack.id,
           updatedResult.audio_filename || activeTrack.title,
           updatedResult,
-          nextPatches,
+          syncedPatches,
           activeTrack.isDemo
         );
       }
@@ -1303,25 +1421,28 @@ export function App(): React.ReactElement {
       midiBytes = new Uint8Array(await resp.arrayBuffer());
     } else {
       const midi = new Midi();
-      midi.header.setTempo(activeResult.average_bpm || 80);
+      const targetBpm = Math.max(24, activeResult.average_bpm || 80);
+      const baseBpm = Math.max(24, activeResult.base_bpm || targetBpm);
+      const tempoScale = baseBpm / targetBpm;
+      midi.header.setTempo(targetBpm);
       const rh = midi.addTrack();
       rh.name = "Right Hand";
       const lh = midi.addTrack();
       lh.name = "Left Hand";
-      const secPerQl = 60.0 / Math.max(20, activeResult.average_bpm || 80);
+      const secPerQl = 60.0 / targetBpm;
       for (const n of activeResult.notes_metadata) {
         if (n.deleted) continue;
         const target = n.hand === "left" ? lh : rh;
         target.addNote({
           midi: n.midi,
-          time: n.onset_sec,
+          time: n.onset_sec * tempoScale,
           duration: Math.max(0.08, (n.duration_ql || 0.5) * secPerQl),
           velocity: 0.72,
         });
       }
       for (const p of activeResult.pedal_intervals) {
-        lh.addCC({ number: 64, value: 1, time: p.start_sec });
-        lh.addCC({ number: 64, value: 0, time: p.end_sec });
+        lh.addCC({ number: 64, value: 1, time: p.start_sec * tempoScale });
+        lh.addCC({ number: 64, value: 0, time: p.end_sec * tempoScale });
       }
       midiBytes = midi.toArray();
     }
@@ -1634,7 +1755,7 @@ export function App(): React.ReactElement {
               durationSec={effectiveDurationSec}
               currentSec={currentSec}
               isPlaying={isPlaying}
-              playbackRate={playbackRate}
+              playbackRate={effectivePlaybackRate}
               audioMuted={channel === "score_only"}
               timeMap={activeResult.time_map}
               pedalIntervals={activeResult.pedal_intervals}
@@ -1658,11 +1779,24 @@ export function App(): React.ReactElement {
             keyIsHeuristic={activeResult.key_is_heuristic}
             detectedTimeSignature={activeResult.detected_time_signature}
             timeSignatureIsHeuristic={activeResult.time_signature_is_heuristic}
+            averageBpm={activeResult.average_bpm}
+            baseBpm={activeResult.base_bpm}
             simplicityMode={activeResult.simplicity_mode || "standard"}
             accConfidenceEstimate={activeResult.acc_confidence_estimate}
             notesMetadata={activeResult.notes_metadata}
             selectedNoteId={selectedNote?.id ?? null}
             isRequantizing={isRequantizing}
+            hasAgentApi={Boolean(backendConfig)}
+            agentInfoSummary={
+              backendConfig && activeTrack
+                ? {
+                    baseUrl: backendConfig.baseUrl,
+                    token: backendConfig.token,
+                    jobId: activeTrack.id,
+                    isDemo: activeTrack.isDemo,
+                  }
+                : null
+            }
             onChangeKey={(override_key) =>
               applyRequantize({ override_key }, `已切换调号为 ${override_key}`)
             }
@@ -1670,6 +1804,15 @@ export function App(): React.ReactElement {
               applyRequantize(
                 { override_time_signature },
                 `已重新按 ${override_time_signature} 拍对齐小节`
+              )
+            }
+            onChangeBpm={(override_bpm) =>
+              applyRequantize({ override_bpm }, `已调整乐谱速度为 ♩ = ${Math.round(override_bpm)} BPM`)
+            }
+            onResetBpm={() =>
+              applyRequantize(
+                { reset_bpm: true },
+                `已恢复原曲识别速度 ♩ = ${Math.round(activeResult.base_bpm || activeResult.average_bpm)} BPM`
               )
             }
             onChangeSimplicity={(simplicity_mode) =>

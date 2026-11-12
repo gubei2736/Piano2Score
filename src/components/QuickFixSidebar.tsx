@@ -1,5 +1,5 @@
-import React from "react";
-import { CheckCircle2, Play, Sparkles } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Bot, CheckCircle2, Copy, Minus, Play, Plus, RotateCcw, Sparkles } from "lucide-react";
 import type { NoteMetadata, NotePatch, SimplicityMode } from "../types/api";
 
 interface QuickFixSidebarProps {
@@ -7,13 +7,19 @@ interface QuickFixSidebarProps {
   keyIsHeuristic: boolean;
   detectedTimeSignature: string;
   timeSignatureIsHeuristic: boolean;
+  averageBpm: number;
+  baseBpm?: number;
   simplicityMode: SimplicityMode;
   accConfidenceEstimate: number;
   notesMetadata: NoteMetadata[];
   selectedNoteId?: string | null;
   isRequantizing: boolean;
+  hasAgentApi?: boolean;
+  agentInfoSummary?: { baseUrl: string; token: string; jobId: string; isDemo?: boolean } | null;
   onChangeKey: (newKey: string) => void;
   onChangeTimeSignature: (newTs: string) => void;
+  onChangeBpm: (newBpm: number) => void;
+  onResetBpm?: () => void;
   onChangeSimplicity: (mode: SimplicityMode) => void;
   onApplyPatch: (patch: NotePatch, resolvedMessage?: string) => void;
   onAcceptAllReviews: () => void;
@@ -50,13 +56,19 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   keyIsHeuristic,
   detectedTimeSignature,
   timeSignatureIsHeuristic,
+  averageBpm,
+  baseBpm,
   simplicityMode,
   accConfidenceEstimate,
   notesMetadata,
   selectedNoteId,
   isRequantizing,
+  hasAgentApi,
+  agentInfoSummary,
   onChangeKey,
   onChangeTimeSignature,
+  onChangeBpm,
+  onResetBpm,
   onChangeSimplicity,
   onApplyPatch,
   onAcceptAllReviews,
@@ -68,6 +80,60 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   const keyList = KEY_OPTIONS.includes(detectedKey)
     ? KEY_OPTIONS
     : [detectedKey, ...KEY_OPTIONS];
+
+  const roundedAvgBpm = Math.max(30, Math.min(240, Math.round(averageBpm || 80)));
+  const [draftBpm, setDraftBpm] = useState<number>(roundedAvgBpm);
+  const [draftBpmText, setDraftBpmText] = useState<string>(String(roundedAvgBpm));
+  const [showAgentApi, setShowAgentApi] = useState<boolean>(false);
+  const [copiedAgent, setCopiedAgent] = useState<boolean>(false);
+
+  useEffect(() => {
+    const synced = Math.max(30, Math.min(240, Math.round(averageBpm || 80)));
+    setDraftBpm(synced);
+    setDraftBpmText(String(synced));
+  }, [averageBpm]);
+
+  const isCompoundMeter = ["6/8", "9/8", "12/8"].includes(detectedTimeSignature);
+  const tempoBeatSymbol = isCompoundMeter ? "♩." : "♩";
+  const isBpmModified =
+    typeof baseBpm === "number" &&
+    baseBpm > 1 &&
+    Math.abs((averageBpm || baseBpm) - baseBpm) >= 0.5;
+
+  const commitBpm = (rawVal: number) => {
+    const clamped = Math.max(30, Math.min(240, Math.round(Number.isFinite(rawVal) ? rawVal : roundedAvgBpm)));
+    setDraftBpm(clamped);
+    setDraftBpmText(String(clamped));
+    if (Math.abs(clamped - Math.round(averageBpm || 80)) >= 1) {
+      onChangeBpm(clamped);
+    }
+  };
+
+  const handleCopyAgentConfig = async () => {
+    if (!agentInfoSummary) return;
+    const payload = JSON.stringify(
+      {
+        baseUrl: agentInfoSummary.baseUrl,
+        token: agentInfoSummary.token,
+        jobId: agentInfoSummary.jobId,
+        endpoints: {
+          listJobs: "GET /api/v1/jobs",
+          getReviews: `GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=1`,
+          getAudioSlice: `GET /api/v1/jobs/${agentInfoSummary.jobId}/audio/slice?start_sec=0&end_sec=5`,
+          resolveReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve`,
+        },
+      },
+      null,
+      2
+    );
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopiedAgent(true);
+      window.setTimeout(() => setCopiedAgent(false), 1800);
+    } catch {
+      // ignore clipboard errors in headless environments
+    }
+  };
 
   return (
     <aside
@@ -142,6 +208,122 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
           </div>
         </div>
 
+        {/* Tempo / BPM Control */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="score-bpm-input"
+              className="text-[11px] flex items-center gap-1"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <span>乐谱速度</span>
+              <span className="mono-num font-medium" style={{ color: "var(--ink-primary)" }}>
+                ({tempoBeatSymbol} = {draftBpm})
+              </span>
+            </label>
+            {isBpmModified && onResetBpm && (
+              <button
+                type="button"
+                data-testid="score-bpm-reset"
+                disabled={isRequantizing}
+                onClick={onResetBpm}
+                className="text-[11px] inline-flex items-center gap-1 hover:underline disabled:opacity-40"
+                style={{ color: "var(--accent-primary)" }}
+                title={`恢复原曲检测速度 ${Math.round(baseBpm || 80)} BPM`}
+              >
+                <RotateCcw className="w-3 h-3" />
+                原速 {Math.round(baseBpm || 80)}
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="score-bpm-decrease"
+              disabled={isRequantizing || draftBpm <= 30}
+              onClick={() => commitBpm(draftBpm - 5)}
+              className="w-7 h-7 rounded-md border flex items-center justify-center shrink-0 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40"
+              style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+              title="降速 5 BPM"
+              aria-label="降速 5 BPM"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+
+            <input
+              type="range"
+              data-testid="score-bpm-slider"
+              min={30}
+              max={240}
+              step={1}
+              value={draftBpm}
+              disabled={isRequantizing}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setDraftBpm(v);
+                setDraftBpmText(String(v));
+              }}
+              onPointerUp={(e) => commitBpm(Number(e.currentTarget.value))}
+              onKeyUp={(e) => commitBpm(Number(e.currentTarget.value))}
+              onBlur={(e) => commitBpm(Number(e.currentTarget.value))}
+              className="flex-1 min-w-0 accent-[#2c5e4f] cursor-pointer"
+              aria-label="乐谱速度滑块"
+            />
+
+            <button
+              type="button"
+              data-testid="score-bpm-increase"
+              disabled={isRequantizing || draftBpm >= 240}
+              onClick={() => commitBpm(draftBpm + 5)}
+              className="w-7 h-7 rounded-md border flex items-center justify-center shrink-0 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40"
+              style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+              title="提速 5 BPM"
+              aria-label="提速 5 BPM"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+
+            <input
+              id="score-bpm-input"
+              data-testid="score-bpm-input"
+              type="number"
+              min={30}
+              max={240}
+              step={1}
+              value={draftBpmText}
+              disabled={isRequantizing}
+              onChange={(e) => {
+                const txt = e.target.value;
+                setDraftBpmText(txt);
+                const parsed = Number(txt);
+                if (txt.trim() !== "" && Number.isFinite(parsed) && parsed >= 30 && parsed <= 240) {
+                  setDraftBpm(Math.round(parsed));
+                }
+              }}
+              onBlur={(e) => {
+                const txt = e.currentTarget.value;
+                const parsed = Number(txt);
+                commitBpm(txt.trim() === "" || !Number.isFinite(parsed) ? roundedAvgBpm : parsed);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  const txt = e.currentTarget.value;
+                  const parsed = Number(txt);
+                  commitBpm(txt.trim() === "" || !Number.isFinite(parsed) ? roundedAvgBpm : parsed);
+                }
+              }}
+              className="w-14 h-7 px-1.5 rounded-md text-xs mono-num text-center border outline-none"
+              style={{
+                backgroundColor: "var(--bg-paper)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--ink-primary)",
+              }}
+              aria-label="乐谱速度数值"
+            />
+          </div>
+        </div>
+
         <div>
           <label className="block text-[11px] mb-1" style={{ color: "var(--ink-muted)" }}>
             谱面繁简度
@@ -165,30 +347,93 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
 
       {/* Middle: AI Proofreading Queue */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             <span
-              className="w-2 h-2 rounded-full"
+              className="w-2 h-2 rounded-full shrink-0"
               style={{
                 backgroundColor:
                   reviewNotes.length > 0 ? "var(--accent-amber)" : "var(--accent-primary)",
               }}
             />
-            <h3 className="text-xs font-semibold">
+            <h3 className="text-xs font-semibold truncate">
               AI 待确认音符 ( <span className="mono-num">{reviewNotes.length}</span> )
             </h3>
           </div>
 
-          <button
-            type="button"
-            disabled={reviewNotes.length === 0 || isRequantizing}
-            onClick={onAcceptAllReviews}
-            className="text-xs font-medium disabled:opacity-40 hover:underline"
-            style={{ color: "var(--accent-primary)" }}
-          >
-            全部采用
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {hasAgentApi && (
+              <button
+                type="button"
+                data-testid="toggle-agent-api-btn"
+                onClick={() => setShowAgentApi((v) => !v)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                style={{
+                  borderColor: showAgentApi ? "var(--accent-primary)" : "var(--border-subtle)",
+                  color: showAgentApi ? "var(--accent-primary)" : "var(--ink-muted)",
+                }}
+                title="查看本地 Agent 自动校对 API 端点"
+              >
+                <Bot className="w-3 h-3" />
+                Agent
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={reviewNotes.length === 0 || isRequantizing}
+              onClick={onAcceptAllReviews}
+              className="text-xs font-medium disabled:opacity-40 hover:underline"
+              style={{ color: "var(--accent-primary)" }}
+            >
+              全部采用
+            </button>
+          </div>
         </div>
+
+        {showAgentApi && (
+          <div
+            className="rounded-lg p-2.5 border text-[11px] space-y-1.5"
+            style={{
+              backgroundColor: "var(--bg-paper)",
+              borderColor: "var(--border-subtle)",
+              color: "var(--ink-muted)",
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                Agent 控制接口 (SSE 实时同步)
+              </span>
+              {agentInfoSummary && !agentInfoSummary.isDemo && (
+                <button
+                  type="button"
+                  onClick={handleCopyAgentConfig}
+                  className="inline-flex items-center gap-1 hover:underline"
+                  style={{ color: "var(--accent-primary)" }}
+                >
+                  <Copy className="w-3 h-3" />
+                  {copiedAgent ? "已复制" : "复制配置"}
+                </button>
+              )}
+            </div>
+            {!agentInfoSummary || agentInfoSummary.isDemo ? (
+              <p className="leading-relaxed">
+                当前为静态示例曲目。导入真实钢琴音频完成转录后，外部 Agent 可通过本地 HTTP API 拉取待确认上下文及音频切片并回写校对。
+              </p>
+            ) : (
+              <div className="space-y-1 font-mono text-[10px] break-all">
+                <div>Endpoint: {agentInfoSummary.baseUrl}</div>
+                <div>Job ID: {agentInfoSummary.jobId}</div>
+                <div className="opacity-80">
+                  GET /api/v1/jobs/{agentInfoSummary.jobId}/reviews
+                </div>
+                <div className="opacity-80">
+                  POST /api/v1/jobs/{agentInfoSummary.jobId}/reviews/resolve
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
           全曲 <span className="font-semibold mono-num">{accPct}%</span> 音符已自动对齐，仅剩以下{" "}

@@ -22,6 +22,21 @@ let backendConfig: BackendConfig | null = null;
 let backendStartPromise: Promise<BackendConfig> | null = null;
 let isQuitting = false;
 
+function getAgentEndpointPath(): string {
+  return path.join(app.getPath("userData"), "runtime", "agent_api.json");
+}
+
+function removeAgentEndpointFile(): void {
+  try {
+    const p = getAgentEndpointPath();
+    if (fs.existsSync(p)) {
+      fs.unlinkSync(p);
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
 function getPlatformBinDir(): string {
   const base = app.isPackaged
     ? path.join(process.resourcesPath, "bin")
@@ -183,6 +198,7 @@ async function startBackendSidecar(): Promise<BackendConfig> {
     proc.on("exit", (code) => {
       backendConfig = null;
       backendStartPromise = null;
+      removeAgentEndpointFile();
       if (!isQuitting) {
         console.warn(`[electron] Python sidecar exited unexpectedly (code=${code})`);
       }
@@ -193,6 +209,30 @@ async function startBackendSidecar(): Promise<BackendConfig> {
       baseUrl: `http://127.0.0.1:${handshake.port}`,
       token: authToken,
     };
+    try {
+      const agentPath = getAgentEndpointPath();
+      fs.mkdirSync(path.dirname(agentPath), { recursive: true });
+      const tmpAgentPath = `${agentPath}.tmp`;
+      fs.writeFileSync(
+        tmpAgentPath,
+        JSON.stringify(
+          {
+            baseUrl: backendConfig.baseUrl,
+            token: authToken,
+            pid: handshake.pid,
+            electronPid: process.pid,
+            startedAt: new Date().toISOString(),
+            openapiUrl: `${backendConfig.baseUrl}/openapi.json`,
+          },
+          null,
+          2
+        ),
+        "utf-8"
+      );
+      fs.renameSync(tmpAgentPath, agentPath);
+    } catch (err) {
+      console.warn("[electron] Failed to write agent_api.json:", err);
+    }
     return backendConfig;
   })();
 
@@ -383,6 +423,7 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  removeAgentEndpointFile();
   if (sidecarProc && sidecarProc.exitCode === null) {
     sidecarProc.kill();
   }

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 import music21
+import pretty_midi
 import pytest
 from fastapi.testclient import TestClient
 
@@ -913,3 +916,210 @@ def test_spectral_bleed_pruning_and_contextual_pitch_spelling() -> None:
         for m in [43, 67, 69, 71, 72, 74, 76, 78, 79, 55, 62, 67]
     ]
     assert estimate_key_signature(g_major_notes) == "G Major"
+
+
+def _seed_agent_test_job(
+    tmp_path: Path,
+    job_id: str = "job_agent_test",
+    float32_wav: bool = False,
+) -> tuple[Path, str]:
+    wav_path = tmp_path / "jobs" / job_id / "decoded.wav"
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    if float32_wav:
+        import numpy as np
+        import scipy.io.wavfile as wavfile
+
+        samples = (0.2 * np.sin(2.0 * np.pi * 440.0 * np.arange(44100 * 4) / 44100.0)).astype(np.float32)
+        wavfile.write(str(wav_path), 44100, samples)
+    else:
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x01\x00" * (16000 * 4))
+
+    beats = [i * 0.5 for i in range(9)]  # 120 BPM
+    raw_notes = [
+        # Solid anchor chord
+        {"id": "n_anchor_r", "midi": 72, "t_on": 0.0, "t_off": 0.48, "velocity": 86, "p_conf": 0.98},
+        {"id": "n_anchor_l", "midi": 48, "t_on": 0.0, "t_off": 0.95, "velocity": 84, "p_conf": 0.98},
+        # Borderline mid-register low-confidence note -> needs_review
+        {"id": "n_review_split", "midi": 62, "t_on": 0.5, "t_off": 0.95, "velocity": 68, "p_conf": 0.55},
+        # Ultra-soft brief grace/ghost note before next beat -> needs_review (ornament_or_ghost)
+        {"id": "n_review_ghost", "midi": 73, "t_on": 1.46, "t_off": 1.50, "velocity": 28, "p_conf": 0.62},
+        # Next downbeat note
+        {"id": "n_main_2", "midi": 74, "t_on": 1.50, "t_off": 1.98, "velocity": 88, "p_conf": 0.97},
+        # Low-confidence wrong pitch candidate -> transpose candidate
+        {"id": "n_review_pitch", "midi": 66, "t_on": 2.00, "t_off": 2.48, "velocity": 65, "p_conf": 0.52},
+    ]
+
+    store = JobStore(tmp_path)
+    state = {
+        "job_id": job_id,
+        "status": "completed",
+        "title": "Agent Review Fixture",
+        "audio_filename": "agent_fixture.wav",
+        "audio_path": str(wav_path),
+        "wav_path": str(wav_path),
+        "duration_sec": 4.0,
+        "quantize_grid": "1/16",
+        "simplicity_mode": "standard",
+        "enable_pedal_clean": False,
+        "raw_notes": raw_notes,
+        "pedal_intervals": [{"start_sec": 0.0, "end_sec": 1.9}],
+        "beats": beats,
+        "downbeats": beats[::4],
+        "detected_key": "C Major",
+        "key_is_heuristic": False,
+        "detected_time_signature": "4/4",
+        "time_signature_is_heuristic": False,
+        "active_key": "C Major",
+        "active_time_signature": "4/4",
+        "base_bpm": 120.0,
+        "override_bpm": None,
+        "patches_by_id": {},
+        "revision": 1,
+        "latest_result": {},
+    }
+    state, init_res = requantize_from_state(state)
+    state["revision"] = 1
+    state["latest_result"]["revision"] = 1
+    store.save_state_to_disk(job_id, state)
+    assert any(n.get("needs_review") for n in init_res["notes_metadata"])
+    return tmp_path, job_id
+
+
+def test_agent_review_api_and_audio_slice(tmp_path: Path) -> None:
+    data_dir, job_id = _seed_agent_test_job(tmp_path, float32_wav=True)
+    token = "agent_test_token_789"
+    app = create_app(data_dir=data_dir, auth_token=token)
+
+    with TestClient(app) as client:
+        # 1. List jobs exposes pending_review_count, revision, and base_bpm
+        jobs_resp = client.get("/api/v1/jobs", headers={"X-P2S-Token": token})
+        assert jobs_resp.status_code == 200
+        jobs = jobs_resp.json()["items"]
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == job_id
+        assert jobs[0]["base_bpm"] == 120.0
+        assert jobs[0]["pending_review_count"] >= 2
+
+        # 2. Fetch compact review context with velocity, t_on/t_off, neighbor context, and audio slice URL
+        rev_resp = client.get(
+            f"/api/v1/jobs/{job_id}/reviews?context_measures=1",
+            headers={"X-P2S-Token": token},
+        )
+        assert rev_resp.status_code == 200
+        rev_body = rev_resp.json()
+        assert rev_body["revision"] == 1
+        pending_by_id = {n["id"]: n for n in rev_body["pending_notes"]}
+        assert "n_review_split" in pending_by_id
+        assert pending_by_id["n_review_split"]["velocity"] == 68
+        assert len(pending_by_id["n_review_split"]["context_notes"]) >= 2
+
+        # 3. Audio slice endpoint converts float32 decoded.wav cleanly to playable 16-bit PCM WAV bytes
+        slice_url = pending_by_id["n_review_split"]["audio_slice_url"]
+        slice_resp = client.get(slice_url, headers={"X-P2S-Token": token})
+        assert slice_resp.status_code == 200
+        assert "audio/wav" in slice_resp.headers["content-type"]
+        with wave.open(io.BytesIO(slice_resp.content), "rb") as wf:
+            assert wf.getframerate() == 44100
+            assert wf.getsampwidth() == 2
+            assert 44100 // 2 <= wf.getnframes() <= 44100 * 4
+
+        # 4. Expected-revision conflict protection
+        conflict = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve",
+            headers={"X-P2S-Token": token},
+            json={
+                "expected_revision": 99,
+                "decisions": [{"id": "n_review_split", "action": "accept"}],
+            },
+        )
+        assert conflict.status_code == 409
+
+        # 5. Batch resolve mixed Agent actions (set_hand, delete ghost, transpose pitch)
+        decisions = [
+            {"id": "n_review_split", "action": "set_hand", "hand": "left"},
+            {"id": "n_review_pitch", "action": "transpose", "midi_offset": 1},
+        ]
+        if "n_review_ghost" in pending_by_id:
+            decisions.append({"id": "n_review_ghost", "action": "delete"})
+
+        resolve_resp = client.post(
+            f"/api/v1/jobs/{job_id}/reviews/resolve",
+            headers={"X-P2S-Token": token},
+            json={
+                "expected_revision": 1,
+                "decisions": decisions,
+            },
+        )
+        assert resolve_resp.status_code == 200
+        resolved_body = resolve_resp.json()
+        assert resolved_body["revision"] == 2
+        assert resolved_body["pending_review_count"] == 0
+        meta_by_id = {n["id"]: n for n in resolved_body["notes_metadata"]}
+        assert meta_by_id["n_review_split"]["hand"] == "left"
+        assert meta_by_id["n_review_split"]["needs_review"] is False
+        assert meta_by_id["n_review_pitch"]["midi"] == 67
+        if "n_review_ghost" in meta_by_id:
+            assert meta_by_id["n_review_ghost"]["deleted"] is True
+
+        # 6. Verify resolved history via include_resolved=true
+        after_rev = client.get(
+            f"/api/v1/jobs/{job_id}/reviews?include_resolved=true",
+            headers={"X-P2S-Token": token},
+        )
+        assert after_rev.status_code == 200
+        assert after_rev.json()["pending_count"] == 0
+        assert len(after_rev.json().get("resolved_notes", [])) >= 2
+
+
+def test_score_tempo_override_and_midi_scaling(tmp_path: Path) -> None:
+    data_dir, job_id = _seed_agent_test_job(tmp_path, job_id="job_tempo_test")
+    token = "tempo_test_token_456"
+    app = create_app(data_dir=data_dir, auth_token=token)
+
+    with TestClient(app) as client:
+        # 1. Override score tempo from 120 -> 150 BPM
+        r1 = client.post(
+            f"/api/v1/jobs/{job_id}/requantize",
+            headers={"X-P2S-Token": token},
+            json={"override_bpm": 150.0},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["base_bpm"] == 120.0
+        assert b1["average_bpm"] == 150.0
+        assert "<per-minute>150</per-minute>" in b1["musicxml_content"] or "<per-minute>150.0</per-minute>" in b1["musicxml_content"]
+
+        # 2. Subsequent key change preserves custom override_bpm=150.0
+        r2 = client.post(
+            f"/api/v1/jobs/{job_id}/requantize",
+            headers={"X-P2S-Token": token},
+            json={"override_key": "G Major"},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["detected_key"] == "G Major"
+        assert b2["average_bpm"] == 150.0
+        assert b2["base_bpm"] == 120.0
+
+        # 3. Exported MIDI scales note onsets by base_bpm/target_bpm (120/150 = 0.8) and uses 150 BPM header
+        midi_resp = client.get(f"/api/v1/jobs/{job_id}/midi", headers={"X-P2S-Token": token})
+        assert midi_resp.status_code == 200
+        pm = pretty_midi.PrettyMIDI(io.BytesIO(midi_resp.content))
+        _, tempi = pm.get_tempo_changes()
+        assert abs(float(tempi[0]) - 150.0) < 0.5
+        all_notes = [n for inst in pm.instruments for n in inst.notes]
+        # n_main_2 was originally at t=1.5s; at 150/120 speed it starts at 1.2s
+        assert any(n.pitch == 74 and abs(n.start - 1.2) < 0.08 for n in all_notes)
+
+        # 4. reset_bpm=true cleanly restores original detected 120.0 BPM
+        r3 = client.post(
+            f"/api/v1/jobs/{job_id}/requantize",
+            headers={"X-P2S-Token": token},
+            json={"reset_bpm": True},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["average_bpm"] == 120.0
