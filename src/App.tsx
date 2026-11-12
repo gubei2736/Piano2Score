@@ -73,7 +73,9 @@ export function App(): React.ReactElement {
 
   const wsRef = useRef<WaveSurfer | null>(null);
   const synthRef = useRef<Tone.PolySynth | null>(null);
-  const lastSynthSecRef = useRef<number>(0);
+  const playheadSecRef = useRef<number>(0);
+  const lastSynthSecRef = useRef<number>(-0.02);
+  const playedNotesRef = useRef<Set<string>>(new Set());
   const rafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -106,9 +108,10 @@ export function App(): React.ReactElement {
     };
   }, []);
 
-  // Apply dark mode class on root container
+  // Apply dark mode class on root container and sync Electron window chrome
   useEffect(() => {
     document.documentElement.classList.toggle("theme-dark", isDark);
+    window.piano2score?.setTheme?.(isDark).catch(() => {});
   }, [isDark]);
 
   const activeTrack = activeTrackId ? tracks[activeTrackId] : undefined;
@@ -144,6 +147,14 @@ export function App(): React.ReactElement {
     return secToMeasureBeat(currentSec, activeResult.time_map);
   }, [activeResult, currentSec]);
 
+  const activeBarQl = useMemo(() => {
+    const ts = activeResult?.detected_time_signature || "4/4";
+    const parts = ts.split("/");
+    const num = Number(parts[0]) || 4;
+    const den = Number(parts[1]) || 4;
+    return num * (4.0 / den);
+  }, [activeResult?.detected_time_signature]);
+
   const effectiveDurationSec = useMemo(() => {
     if (!activeResult) return 16.0;
     if (activeResult.duration_sec && activeResult.duration_sec > 0.1) {
@@ -153,63 +164,110 @@ export function App(): React.ReactElement {
     return Math.max(4.0, (lastMap?.sec ?? 15.0) + 1.5);
   }, [activeResult]);
 
+  const ensureToneReady = useCallback(async () => {
+    if (Tone.getContext().state !== "running") {
+      await Tone.start().catch(() => {});
+    }
+    if (!synthRef.current) {
+      synthRef.current = new Tone.PolySynth({
+        voice: Tone.Synth,
+        maxPolyphony: 64,
+        options: {
+          oscillator: { type: "triangle" },
+          envelope: { attack: 0.008, decay: 0.3, sustain: 0.25, release: 0.9 },
+        },
+      }).toDestination();
+      synthRef.current.volume.value = -6;
+    }
+  }, []);
+
   // Trigger Tone.js score notes between [prevSec, nextSec]
   const triggerScoreAudioWindow = useCallback(
     (prevSec: number, nextSec: number) => {
       if (!activeResult || channel === "audio_only") return;
-      if (nextSec <= prevSec || nextSec - prevSec > 0.5) return;
+      if (nextSec <= prevSec || nextSec - prevSec > 1.5) return;
 
       if (!synthRef.current) {
-        synthRef.current = new Tone.PolySynth(Tone.Synth, {
-          oscillator: { type: "triangle" },
-          envelope: { attack: 0.01, decay: 0.2, sustain: 0.3, release: 0.8 },
+        synthRef.current = new Tone.PolySynth({
+          voice: Tone.Synth,
+          maxPolyphony: 64,
+          options: {
+            oscillator: { type: "triangle" },
+            envelope: { attack: 0.008, decay: 0.3, sustain: 0.25, release: 0.9 },
+          },
         }).toDestination();
-        synthRef.current.volume.value = -8;
+        synthRef.current.volume.value = -6;
+      }
+
+      if (Tone.getContext().state !== "running") {
+        void Tone.start().catch(() => {});
       }
 
       const bpm = Math.max(20, activeResult.average_bpm || 80);
       const secPerQl = 60.0 / (bpm * playbackRate);
 
       for (const n of activeResult.notes_metadata) {
-        if (n.deleted) continue;
-        if (n.onset_sec > prevSec && n.onset_sec <= nextSec) {
+        if (n.deleted || playedNotesRef.current.has(n.id)) continue;
+        if (n.onset_sec >= prevSec - 0.002 && n.onset_sec <= nextSec) {
+          playedNotesRef.current.add(n.id);
           const durSec = Math.max(0.12, Math.min(2.5, (n.duration_ql || 0.5) * secPerQl));
           const freq = Tone.Frequency(n.midi, "midi").toFrequency();
-          synthRef.current.triggerAttackRelease(freq, durSec);
+          try {
+            synthRef.current.triggerAttackRelease(freq, durSec);
+          } catch {
+            // ignore transient voice limits
+          }
         }
       }
     },
     [activeResult, channel, playbackRate]
   );
 
-  // Playback timer when Wavesurfer is absent (demo mode) + Tone.js synthesis loop
+  // Unified 60fps playback loop: polls WaveSurfer for real audio OR advances clock in demo mode
   useEffect(() => {
     if (!isPlaying || !activeResult) {
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      synthRef.current?.releaseAll?.();
       return;
     }
 
     lastFrameTimeRef.current = performance.now();
-    lastSynthSecRef.current = currentSec;
+    playheadSecRef.current = currentSec;
+    lastSynthSecRef.current = Math.max(-0.02, currentSec - 0.015);
 
     const tick = (now: number) => {
-      const dt = (now - lastFrameTimeRef.current) / 1000.0;
+      const dt = Math.min(0.1, Math.max(0, (now - lastFrameTimeRef.current) / 1000.0));
       lastFrameTimeRef.current = now;
 
-      if (!activeTrack?.audioBlobUrl) {
-        setCurrentSec((prev) => {
-          const next = prev + dt * playbackRate;
-          triggerScoreAudioWindow(prev, next);
-          if (next >= effectiveDurationSec) {
-            setIsPlaying(false);
-            return 0;
-          }
-          return next;
-        });
+      if (activeTrack?.audioBlobUrl && wsRef.current) {
+        const wsSec = wsRef.current.getCurrentTime();
+        const prev = lastSynthSecRef.current;
+        if (wsSec > prev + 0.0005) {
+          lastSynthSecRef.current = wsSec;
+          playheadSecRef.current = wsSec;
+          triggerScoreAudioWindow(prev, wsSec);
+          setCurrentSec(wsSec);
+        }
+      } else {
+        const prev = lastSynthSecRef.current;
+        const next = playheadSecRef.current + dt * playbackRate;
+        playheadSecRef.current = next;
+        lastSynthSecRef.current = next;
+        triggerScoreAudioWindow(prev, next);
+        if (next >= effectiveDurationSec) {
+          playheadSecRef.current = 0;
+          lastSynthSecRef.current = -0.02;
+          playedNotesRef.current.clear();
+          setIsPlaying(false);
+          setCurrentSec(0);
+          return;
+        }
+        setCurrentSec(next);
       }
+
       rafRef.current = requestAnimationFrame(tick);
     };
 
@@ -221,7 +279,7 @@ export function App(): React.ReactElement {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, activeTrack?.audioBlobUrl, playbackRate, effectiveDurationSec, triggerScoreAudioWindow]);
+  }, [isPlaying, activeTrack?.audioBlobUrl, activeResult, playbackRate, effectiveDurationSec, triggerScoreAudioWindow]);
 
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
 
@@ -241,44 +299,74 @@ export function App(): React.ReactElement {
   const handleAudioTimeUpdate = useCallback(
     (sec: number) => {
       const prev = lastSynthSecRef.current;
-      lastSynthSecRef.current = sec;
-      setCurrentSec(sec);
+      playheadSecRef.current = sec;
       if (isPlaying) {
-        triggerScoreAudioWindow(prev, sec);
+        if (sec > prev) {
+          lastSynthSecRef.current = sec;
+          triggerScoreAudioWindow(prev, sec);
+        }
+        setCurrentSec(sec);
       }
     },
     [isPlaying, triggerScoreAudioWindow]
   );
 
   const handleTogglePlay = async () => {
-    if (channel !== "audio_only") {
-      await Tone.start().catch(() => {});
+    if (!isPlaying && channel !== "audio_only") {
+      await ensureToneReady();
+      lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
     }
     setIsPlaying((p) => !p);
   };
 
+  const handleChangeChannel = useCallback(
+    (nextChannel: ListeningChannel) => {
+      setChannel(nextChannel);
+      if (nextChannel === "audio_only") {
+        synthRef.current?.releaseAll?.();
+      } else {
+        void ensureToneReady();
+        playedNotesRef.current.clear();
+        lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
+      }
+    },
+    [ensureToneReady]
+  );
+
   const handleSeekSec = useCallback((sec: number) => {
     const clamped = Math.max(0, sec);
-    lastSynthSecRef.current = clamped;
+    playheadSecRef.current = clamped;
+    lastSynthSecRef.current = Math.max(-0.02, clamped - 0.015);
+    playedNotesRef.current.clear();
+    synthRef.current?.releaseAll?.();
     setCurrentSec(clamped);
     if (wsRef.current) {
-      const dur = wsRef.current.getDuration();
-      if (dur > 0) {
-        wsRef.current.seekTo(Math.min(1, clamped / dur));
-      }
+      wsRef.current.setTime(clamped);
     }
   }, []);
 
   const handleJumpMeasure = useCallback(
     (measure: number) => {
       if (!activeResult) return;
-      const range = getMeasureSecRange(measure, activeResult.time_map);
+      const range = getMeasureSecRange(measure, activeResult.time_map, activeBarQl);
       if (range) {
         handleSeekSec(range.startSec);
       }
     },
-    [activeResult, handleSeekSec]
+    [activeResult, activeBarQl, handleSeekSec]
   );
+
+  const handleSelectTrack = useCallback((id: string) => {
+    setActiveTrackId(id);
+    setIsPlaying(false);
+    playheadSecRef.current = 0;
+    lastSynthSecRef.current = -0.02;
+    playedNotesRef.current.clear();
+    synthRef.current?.releaseAll?.();
+    setCurrentSec(0);
+    setSelectedNote(null);
+    setViewStage("workbench");
+  }, []);
 
   // Load demo workbench score for instant UI preview
   const handleLoadDemo = () => {
@@ -296,6 +384,10 @@ export function App(): React.ReactElement {
     }));
     setTrackOrder((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setActiveTrackId(id);
+    playheadSecRef.current = 0;
+    lastSynthSecRef.current = -0.02;
+    playedNotesRef.current.clear();
+    synthRef.current?.releaseAll?.();
     setCurrentSec(0);
     setIsPlaying(false);
     setSelectedNote(null);
@@ -390,6 +482,10 @@ export function App(): React.ReactElement {
             }));
             setTrackOrder((prev) => [...prev, job_id]);
             setActiveTrackId(job_id);
+            playheadSecRef.current = 0;
+            lastSynthSecRef.current = -0.02;
+            playedNotesRef.current.clear();
+            synthRef.current?.releaseAll?.();
             setCurrentSec(0);
             setIsPlaying(false);
             setSelectedNote(null);
@@ -753,16 +849,29 @@ export function App(): React.ReactElement {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden">
+      {typeof window !== "undefined" && window.piano2score && (
+        <div
+          className="no-print titlebar-drag h-8 px-3.5 border-b flex items-center justify-between shrink-0 select-none text-xs"
+          style={{
+            backgroundColor: "var(--bg-panel)",
+            borderColor: "var(--border-subtle)",
+            color: "var(--ink-muted)",
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0 pr-36">
+            <Music2 className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent-primary)" }} />
+            <span className="font-medium truncate" style={{ color: "var(--ink-primary)" }}>
+              Piano2Score
+            </span>
+            <span className="truncate opacity-80">纯钢琴音频转五线谱</span>
+          </div>
+        </div>
+      )}
+
       <TopPlayerBar
         tracks={sidebarTracks}
         activeTrackId={activeTrackId}
-        onSelectTrack={(id) => {
-          setActiveTrackId(id);
-          setIsPlaying(false);
-          setCurrentSec(0);
-          setSelectedNote(null);
-          setViewStage("workbench");
-        }}
+        onSelectTrack={handleSelectTrack}
         onOpenImport={() => setShowImportModal(true)}
         isPlaying={isPlaying}
         onTogglePlay={handleTogglePlay}
@@ -775,7 +884,7 @@ export function App(): React.ReactElement {
         currentMeasure={activePosition.measure}
         currentSec={currentSec}
         channel={channel}
-        onChangeChannel={setChannel}
+        onChangeChannel={handleChangeChannel}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
         onOpenExport={() => setShowExportModal(true)}
@@ -902,12 +1011,7 @@ export function App(): React.ReactElement {
           <WorkspaceSidebar
             tracks={sidebarTracks}
             activeTrackId={activeTrackId}
-            onSelectTrack={(id) => {
-              setActiveTrackId(id);
-              setIsPlaying(false);
-              setCurrentSec(0);
-              setSelectedNote(null);
-            }}
+            onSelectTrack={handleSelectTrack}
             onOpenImport={() => setShowImportModal(true)}
             notesMetadata={activeResult.notes_metadata}
             totalMeasures={totalMeasures}
@@ -953,7 +1057,11 @@ export function App(): React.ReactElement {
                 wsRef.current = ws;
               }}
               onAudioTimeUpdate={handleAudioTimeUpdate}
-              onAudioFinish={() => setIsPlaying(false)}
+              onAudioFinish={() => {
+                setIsPlaying(false);
+                playedNotesRef.current.clear();
+                synthRef.current?.releaseAll?.();
+              }}
             />
           </div>
 
@@ -987,7 +1095,10 @@ export function App(): React.ReactElement {
               setSelectedNote(n);
               handleJumpMeasure(n.measure);
             }}
-            onPlayMeasure={(m) => {
+            onPlayMeasure={async (m) => {
+              if (channel !== "audio_only") {
+                await ensureToneReady();
+              }
               handleJumpMeasure(m);
               setIsPlaying(true);
             }}

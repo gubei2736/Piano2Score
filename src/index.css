@@ -61,6 +61,14 @@ body,
   background-size: 20px 20px;
 }
 
+.titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 .score-sheet {
   background-color: var(--bg-paper);
   box-shadow: var(--sheet-shadow);

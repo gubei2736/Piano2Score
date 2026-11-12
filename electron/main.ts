@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -204,13 +204,25 @@ async function startBackendSidecar(): Promise<BackendConfig> {
 }
 
 function createWindow(): void {
+  const isDark = nativeTheme.shouldUseDarkColors;
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1120,
     minHeight: 720,
-    title: "Piano2Score",
-    backgroundColor: "#EFECE6",
+    title: "Piano2Score - 纯钢琴音频转五线谱",
+    backgroundColor: isDark ? "#121211" : "#EFECE6",
+    autoHideMenuBar: true,
+    ...(process.platform === "win32" || process.platform === "linux"
+      ? {
+          titleBarStyle: "hidden" as const,
+          titleBarOverlay: {
+            color: isDark ? "#1B1B19" : "#F8F7F4",
+            symbolColor: isDark ? "#ECE9E2" : "#1C1B18",
+            height: 32,
+          },
+        }
+      : { titleBarStyle: "hiddenInset" as const }),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -302,6 +314,23 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle("p2s:set-theme", (_event, isDark: boolean) => {
+    nativeTheme.themeSource = isDark ? "dark" : "light";
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try {
+      mainWindow.setBackgroundColor(isDark ? "#121211" : "#EFECE6");
+      if (typeof mainWindow.setTitleBarOverlay === "function") {
+        mainWindow.setTitleBarOverlay({
+          color: isDark ? "#1B1B19" : "#F8F7F4",
+          symbolColor: isDark ? "#ECE9E2" : "#1C1B18",
+          height: 32,
+        });
+      }
+    } catch {
+      // ignore on platforms without titleBarOverlay support
+    }
+  });
+
   ipcMain.handle(
     "p2s:save-binary-file",
     async (_event, defaultFilename: string, filters: Electron.FileFilter[], bytes: Uint8Array) => {
@@ -320,6 +349,8 @@ function registerIpcHandlers(): void {
 }
 
 app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
+  nativeTheme.themeSource = "light";
   registerIpcHandlers();
   createWindow();
   startBackendSidecar().catch((err) => {

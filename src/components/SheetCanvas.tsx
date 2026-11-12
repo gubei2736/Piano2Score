@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Plus, Sun, Trash2 } from "lucide-react";
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import type { NoteMetadata, NotePatch, TimeMapPoint } from "../types/api";
-import { secToQl } from "../utils/timeMap";
+import { secToMeasureBeat } from "../utils/timeMap";
 
 interface SheetCanvasProps {
   title: string;
@@ -58,19 +58,35 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 }) => {
   const osmdContainerRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
+  const loadedXmlRef = useRef<string>("");
 
   const [zoomPct, setZoomPct] = useState<number>(100);
+  const [committedZoomPct, setCommittedZoomPct] = useState<number>(100);
+  const [baseStageHeight, setBaseStageHeight] = useState<number>(0);
+  const [geometryVersion, setGeometryVersion] = useState<number>(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [cursorCoords, setCursorCoords] = useState<CursorCoords | null>(null);
   const [popoverCoords, setPopoverCoords] = useState<PopoverCoords | null>(null);
 
-  // Measure X-bounds cache extracted from OSMD rendered GraphicalMeasures
+  // Measure X-anchors & bounds extracted from OSMD rendered GraphicalMeasures / VexFlow Staves
   const measureGeometryRef = useRef<
-    Map<number, { left: number; right: number; top: number; height: number; startQl: number; endQl: number }>
+    Map<
+      number,
+      {
+        left: number;
+        right: number;
+        top: number;
+        height: number;
+        anchors: Array<{ relQl: number; x: number }>;
+      }
+    >
   >(new Map());
   const noteElementMapRef = useRef<Map<string, SVGGElement>>(new Map());
+  const onSelectNoteRef = useRef(onSelectNote);
+  onSelectNoteRef.current = onSelectNote;
 
   const barQl = useMemo(() => {
     const parts = detectedTimeSignature.split("/");
@@ -79,7 +95,35 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     return num * (4.0 / den);
   }, [detectedTimeSignature]);
 
-  // Render MusicXML through OpenSheetMusicDisplay
+  // Debounce OSMD SVG re-engraving while allowing instant 60fps CSS zoom preview
+  useEffect(() => {
+    if (zoomPct === committedZoomPct) return;
+    const timer = window.setTimeout(() => {
+      setCommittedZoomPct(zoomPct);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [zoomPct, committedZoomPct]);
+
+  // Alt + MouseWheel smooth zoom inside score viewport
+  useEffect(() => {
+    const el = scrollWrapRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.altKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dir = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0;
+      if (dir !== 0) {
+        setZoomPct((z) => Math.min(200, Math.max(50, z + dir * 10)));
+      }
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+    };
+  }, []);
+
+  // Render MusicXML through OpenSheetMusicDisplay (skips XML reload when only zoom changes)
   useEffect(() => {
     const container = osmdContainerRef.current;
     if (!container || !musicxmlContent) return;
@@ -100,11 +144,15 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             drawCredits: false,
             drawingParameters: "default",
           });
+          loadedXmlRef.current = "";
         }
 
         const osmd = osmdRef.current;
-        await osmd.load(musicxmlContent);
-        if (cancelled) return;
+        if (loadedXmlRef.current !== musicxmlContent) {
+          await osmd.load(musicxmlContent);
+          if (cancelled) return;
+          loadedXmlRef.current = musicxmlContent;
+        }
 
         // Pre-index notes by measure & MIDI pitch (OSMD halfTone = MIDI - 12)
         const reviewQueues = new Map<string, NoteMetadata[]>();
@@ -122,20 +170,43 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         }
         const consumedCounts = new Map<string, number>();
 
-        osmd.Zoom = zoomPct / 100;
+        osmd.Zoom = committedZoomPct / 100;
         osmd.render();
         if (cancelled) return;
 
         // Walk GraphicalSheet to map measure geometry & attach SVG note interaction
-        const sheetEl = sheetRef.current;
+        const stageEl = stageRef.current;
         const measureGeo = new Map<
           number,
-          { left: number; right: number; top: number; height: number; startQl: number; endQl: number }
+          {
+            left: number;
+            right: number;
+            top: number;
+            height: number;
+            anchors: Array<{ relQl: number; x: number }>;
+          }
         >();
         const noteElMap = new Map<string, SVGGElement>();
 
-        if (sheetEl && osmd.GraphicSheet && osmd.GraphicSheet.MeasureList) {
-          const sheetRect = sheetEl.getBoundingClientRect();
+        if (stageEl && osmd.GraphicSheet && osmd.GraphicSheet.MeasureList) {
+          const stageRect = stageEl.getBoundingClientRect();
+          const cssScale = stageEl.offsetWidth > 0 ? stageRect.width / stageEl.offsetWidth : 1;
+          const svgEl = container.querySelector("svg");
+          let svgOffsetX = container.offsetLeft;
+          let svgOffsetY = container.offsetTop;
+          let svgScaleX = committedZoomPct / 100;
+          let svgScaleY = committedZoomPct / 100;
+          if (svgEl) {
+            const svgRect = svgEl.getBoundingClientRect();
+            svgOffsetX = (svgRect.left - stageRect.left) / cssScale;
+            svgOffsetY = (svgRect.top - stageRect.top) / cssScale;
+            const vb = svgEl.viewBox?.baseVal;
+            if (vb && vb.width > 0 && vb.height > 0) {
+              svgScaleX = svgRect.width / cssScale / vb.width;
+              svgScaleY = svgRect.height / cssScale / vb.height;
+            }
+          }
+
           const mList = osmd.GraphicSheet.MeasureList;
 
           for (let mIdx = 0; mIdx < mList.length; mIdx++) {
@@ -144,11 +215,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 
             const topStaffMeasure = stavesInMeasure[0];
             const bottomStaffMeasure = stavesInMeasure[stavesInMeasure.length - 1];
-            const mNumber = mIdx + 1;
+            const mNumber =
+              topStaffMeasure?.MeasureNumber > 0 ? topStaffMeasure.MeasureNumber : mIdx + 1;
 
-            // Extract bounding boxes from rendered staff entry SVG groups
-            let minLeft = Infinity;
-            let maxRight = -Infinity;
+            const anchorBuckets = new Map<number, number[]>();
             let minTop = Infinity;
             let maxBottom = -Infinity;
 
@@ -157,23 +227,35 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               if (!gMeasure) continue;
 
               for (const se of gMeasure.staffEntries) {
+                const rawRelQl =
+                  se.relInMeasureTimestamp?.RealValue != null
+                    ? se.relInMeasureTimestamp.RealValue * 4.0
+                    : 0;
+                const relKey = Math.round(rawRelQl * 1000) / 1000;
+
                 for (const gve of se.graphicalVoiceEntries) {
                   for (const gNote of gve.notes) {
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const svgEl = (gNote as any).getSVGGElement?.() as SVGGElement | undefined;
+                    const svgNoteEl = (gNote as any).getSVGGElement?.() as SVGGElement | undefined;
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
                     const svgId = (gNote as any).getSVGId?.() as string | undefined;
                     const liveEl =
                       (svgId ? (document.getElementById(`vf-${svgId}`) as SVGGElement | null) : null) ||
-                      svgEl;
+                      svgNoteEl;
                     if (!liveEl) continue;
 
-                    const r = liveEl.getBoundingClientRect();
+                    const headEl = (liveEl.querySelector(".vf-notehead") as Element | null) || liveEl;
+                    const r = headEl.getBoundingClientRect();
                     if (r.width > 0 && r.height > 0) {
-                      minLeft = Math.min(minLeft, r.left - sheetRect.left);
-                      maxRight = Math.max(maxRight, r.right - sheetRect.left);
-                      minTop = Math.min(minTop, r.top - sheetRect.top);
-                      maxBottom = Math.max(maxBottom, r.bottom - sheetRect.top);
+                      const xCenter = (r.left + r.width * 0.5 - stageRect.left) / cssScale;
+                      const bucket = anchorBuckets.get(relKey);
+                      if (bucket) {
+                        bucket.push(xCenter);
+                      } else {
+                        anchorBuckets.set(relKey, [xCenter]);
+                      }
+                      minTop = Math.min(minTop, (r.top - stageRect.top) / cssScale);
+                      maxBottom = Math.max(maxBottom, (r.bottom - stageRect.top) / cssScale);
                     }
 
                     const srcNote = gNote.sourceNote;
@@ -212,7 +294,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                       liveEl.style.cursor = "pointer";
                       liveEl.onclick = (ev) => {
                         ev.stopPropagation();
-                        onSelectNote(matchedMeta);
+                        onSelectNoteRef.current(matchedMeta!);
                       };
                     }
                   }
@@ -220,38 +302,97 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               }
             }
 
-            // Fallback measure geometry from OSMD internal bounding box if measure has only rests
-            if (!Number.isFinite(minLeft) && topStaffMeasure && bottomStaffMeasure) {
-              const unitPx = 10.0 * (zoomPct / 100);
+            // Compute exact VexFlow stave barline & staff-top/bottom bounds
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const topVfStave = (topStaffMeasure as any)?.getVFStave?.();
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const bottomVfStave = (bottomStaffMeasure as any)?.getVFStave?.();
+
+            const unitPx = 10.0 * (committedZoomPct / 100);
+            let staveNoteStartX: number;
+            let staveEndBarX: number;
+            let staveTopY: number;
+            let staveBottomY: number;
+
+            if (topVfStave && typeof topVfStave.getX === "function") {
+              const rawStart =
+                typeof topVfStave.getNoteStartX === "function"
+                  ? topVfStave.getNoteStartX()
+                  : topVfStave.getX() + 12;
+              staveNoteStartX = svgOffsetX + rawStart * svgScaleX;
+              staveEndBarX = svgOffsetX + (topVfStave.getX() + topVfStave.getWidth()) * svgScaleX;
+              staveTopY =
+                typeof topVfStave.getYForLine === "function"
+                  ? svgOffsetY + topVfStave.getYForLine(0) * svgScaleY
+                  : svgOffsetY + topVfStave.getY() * svgScaleY;
+              const botStave =
+                bottomVfStave && typeof bottomVfStave.getYForLine === "function"
+                  ? bottomVfStave
+                  : topVfStave;
+              staveBottomY =
+                typeof botStave.getYForLine === "function"
+                  ? svgOffsetY + botStave.getYForLine(4) * svgScaleY
+                  : staveTopY + 110;
+            } else {
               const absX = topStaffMeasure.PositionAndShape.AbsolutePosition.x * unitPx;
+              const beginW = (topStaffMeasure.beginInstructionsWidth || 0) * unitPx;
               const absW = topStaffMeasure.PositionAndShape.Size.width * unitPx;
-              const absY = topStaffMeasure.PositionAndShape.AbsolutePosition.y * unitPx;
-              const bottomY =
+              staveNoteStartX = container.offsetLeft + absX + beginW;
+              staveEndBarX = container.offsetLeft + absX + Math.max(absW, 60);
+              staveTopY = container.offsetTop + topStaffMeasure.PositionAndShape.AbsolutePosition.y * unitPx;
+              staveBottomY =
+                container.offsetTop +
                 (bottomStaffMeasure.PositionAndShape.AbsolutePosition.y +
                   bottomStaffMeasure.PositionAndShape.Size.height) *
-                unitPx;
-              const containerOffsetLeft = container.offsetLeft;
-              const containerOffsetTop = container.offsetTop;
-              minLeft = containerOffsetLeft + absX;
-              maxRight = minLeft + Math.max(absW, 60);
-              minTop = containerOffsetTop + absY;
-              maxBottom = containerOffsetTop + Math.max(bottomY, absY + 120);
+                  unitPx;
             }
 
-            if (Number.isFinite(minLeft)) {
-              measureGeo.set(mNumber, {
-                left: Math.max(12, minLeft - 14),
-                right: maxRight + 16,
-                top: Math.max(8, minTop - 16),
-                height: Math.max(110, maxBottom - minTop + 32),
-                startQl: (mNumber - 1) * barQl,
-                endQl: mNumber * barQl,
+            const anchors: Array<{ relQl: number; x: number }> = [];
+            const sortedRelKeys = Array.from(anchorBuckets.keys()).sort((a, b) => a - b);
+            for (const rq of sortedRelKeys) {
+              const xs = anchorBuckets.get(rq)!;
+              const avgX = xs.reduce((acc, v) => acc + v, 0) / xs.length;
+              anchors.push({ relQl: rq, x: avgX });
+            }
+
+            if (anchors.length === 0 || anchors[0].relQl > 0.02) {
+              anchors.unshift({
+                relQl: 0,
+                x: Math.min(staveNoteStartX, anchors[0]?.x ?? staveNoteStartX),
               });
             }
+
+            // Guarantee strictly non-decreasing visual X across anchors
+            for (let i = 1; i < anchors.length; i++) {
+              if (anchors[i].x < anchors[i - 1].x) {
+                anchors[i].x = anchors[i - 1].x;
+              }
+            }
+
+            const lastAnchor = anchors[anchors.length - 1];
+            const barEndX = Math.max(staveEndBarX, lastAnchor.x + 12);
+            if (lastAnchor.relQl < barQl - 0.01) {
+              anchors.push({ relQl: barQl, x: barEndX });
+            } else if (barEndX > lastAnchor.x) {
+              lastAnchor.x = barEndX;
+            }
+
+            const finalTop = Math.max(4, Math.min(staveTopY, minTop) - 12);
+            const finalBottom = Math.max(staveBottomY, maxBottom) + 12;
+
+            measureGeo.set(mNumber, {
+              left: anchors[0].x,
+              right: anchors[anchors.length - 1].x,
+              top: finalTop,
+              height: Math.max(100, finalBottom - finalTop),
+              anchors,
+            });
           }
+          setBaseStageHeight(container.offsetHeight);
         }
         measureGeometryRef.current = measureGeo;
         noteElementMapRef.current = noteElMap;
+        setGeometryVersion((v) => v + 1);
       } catch (err) {
         if (!cancelled) {
           setRenderError(err instanceof Error ? err.message : String(err));
@@ -264,60 +405,103 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [musicxmlContent, zoomPct, notesMetadata, barQl]);
+  }, [musicxmlContent, committedZoomPct, notesMetadata, barQl]);
 
-  // Update playhead cursor smoothly using piecewise linear sec -> ql interpolation
+  // Update playhead cursor cleanly using identical measure source as sidebar + per-beat OSMD anchors
   useEffect(() => {
-    const ql = Math.max(0, secToQl(currentSec, timeMap));
-    const mNum = Math.max(1, Math.floor(ql / barQl) + 1);
-    const geo = measureGeometryRef.current.get(mNum);
-    if (!geo) {
+    const geoMap = measureGeometryRef.current;
+    if (geoMap.size === 0) {
       setCursorCoords(null);
       return;
     }
-    const frac = Math.min(1, Math.max(0, (ql - geo.startQl) / Math.max(barQl, 0.25)));
-    const x = geo.left + frac * (geo.right - geo.left);
-    setCursorCoords({ x, y: geo.top, height: geo.height });
-  }, [currentSec, timeMap, barQl, musicxmlContent, zoomPct]);
+    const pos = secToMeasureBeat(currentSec, timeMap);
+    const maxGeoMeasure = Math.max(...Array.from(geoMap.keys()));
+    const mNum = Math.min(maxGeoMeasure, Math.max(1, pos.measure));
+    const geo = geoMap.get(mNum);
+    if (!geo || geo.anchors.length === 0) {
+      setCursorCoords(null);
+      return;
+    }
 
-  // Scroll measure into view when user jumps measures
+    const startQl = (mNum - 1) * barQl;
+    const relQl = Math.max(0, Math.min(barQl, pos.ql - startQl));
+    const anchors = geo.anchors;
+
+    let x = anchors[0].x;
+    if (relQl <= anchors[0].relQl) {
+      x = anchors[0].x;
+    } else if (relQl >= anchors[anchors.length - 1].relQl) {
+      x = anchors[anchors.length - 1].x;
+    } else {
+      for (let i = 0; i < anchors.length - 1; i++) {
+        const a = anchors[i];
+        const b = anchors[i + 1];
+        if (relQl >= a.relQl && relQl <= b.relQl) {
+          const spanQl = b.relQl - a.relQl;
+          const t = spanQl > 1e-6 ? (relQl - a.relQl) / spanQl : 0;
+          x = a.x + t * (b.x - a.x);
+          break;
+        }
+      }
+    }
+
+    setCursorCoords({ x, y: geo.top, height: geo.height });
+  }, [currentSec, timeMap, barQl, geometryVersion]);
+
+  // Scroll measure into view when currentMeasure advances across systems or user jumps
   useEffect(() => {
     const wrap = scrollWrapRef.current;
+    const stageEl = stageRef.current;
     const geo = measureGeometryRef.current.get(currentMeasure);
-    if (!wrap || !geo) return;
+    if (!wrap || !stageEl || !geo) return;
+
+    const previewScale = zoomPct / committedZoomPct;
+    const stageTopInSheet = stageEl.offsetTop;
+    const sheetTopInWrap = sheetRef.current?.offsetTop ?? 0;
+    const cursorTopInWrap = sheetTopInWrap + stageTopInSheet + geo.top * previewScale;
+    const cursorBottomInWrap = cursorTopInWrap + geo.height * previewScale;
+
     const viewTop = wrap.scrollTop;
     const viewBottom = viewTop + wrap.clientHeight;
-    if (geo.top < viewTop + 40 || geo.top + geo.height > viewBottom - 40) {
-      wrap.scrollTo({ top: Math.max(0, geo.top - 90), behavior: "smooth" });
+    if (cursorTopInWrap < viewTop + 48 || cursorBottomInWrap > viewBottom - 48) {
+      wrap.scrollTo({ top: Math.max(0, cursorTopInWrap - 96), behavior: "smooth" });
     }
-  }, [currentMeasure]);
+  }, [currentMeasure, geometryVersion, zoomPct, committedZoomPct]);
 
-  // Position floating note action bar above selected note
+  // Position floating note action bar above selected note inside stageRef coordinate space
   useEffect(() => {
-    if (!selectedNote || !sheetRef.current) {
+    const stageEl = stageRef.current;
+    if (!selectedNote || !stageEl) {
       setPopoverCoords(null);
       return;
     }
-    const sheetRect = sheetRef.current.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    const cssScale = stageEl.offsetWidth > 0 ? stageRect.width / stageEl.offsetWidth : 1;
+    const stageW = stageEl.offsetWidth || 860;
+
     const svgEl = noteElementMapRef.current.get(selectedNote.id);
     if (svgEl) {
       const r = svgEl.getBoundingClientRect();
+      const rawX = (r.left - stageRect.left + r.width / 2) / cssScale;
+      const rawY = (r.top - stageRect.top) / cssScale - 52;
       setPopoverCoords({
-        x: Math.min(Math.max(150, r.left - sheetRect.left + r.width / 2), sheetRect.width - 150),
-        y: Math.max(16, r.top - sheetRect.top - 52),
+        x: Math.min(Math.max(150, rawX), stageW - 150),
+        y: Math.max(8, rawY),
       });
       return;
     }
     const geo = measureGeometryRef.current.get(selectedNote.measure);
     if (geo) {
       setPopoverCoords({
-        x: Math.min(Math.max(150, (geo.left + geo.right) / 2), sheetRect.width - 150),
-        y: Math.max(16, geo.top - 48),
+        x: Math.min(Math.max(150, (geo.left + geo.right) / 2), stageW - 150),
+        y: Math.max(8, geo.top - 48),
       });
     } else {
-      setPopoverCoords({ x: 320, y: 120 });
+      setPopoverCoords({ x: 320, y: 80 });
     }
-  }, [selectedNote, musicxmlContent, zoomPct]);
+  }, [selectedNote, geometryVersion]);
+
+  const previewScale = zoomPct / committedZoomPct;
 
   const tempoUnitSymbol = COMPOUND_METERS.has(detectedTimeSignature) ? "♩." : "♩";
 
@@ -373,18 +557,25 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         >
           <button
             type="button"
-            onClick={() => setZoomPct((z) => Math.max(60, z - 10))}
+            onClick={() => setZoomPct((z) => Math.max(50, z - 10))}
             className="p-1 rounded hover:opacity-75"
-            title="缩小乐谱"
+            title="缩小乐谱 (支持 Alt + 鼠标滚轮)"
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
-          <span className="text-xs mono-num px-1.5 min-w-[42px] text-center">{zoomPct}%</span>
           <button
             type="button"
-            onClick={() => setZoomPct((z) => Math.min(160, z + 10))}
+            onClick={() => setZoomPct(100)}
+            title="重置缩放到 100% (支持 Alt + 鼠标滚轮)"
+            className="text-xs mono-num px-1.5 min-w-[44px] text-center hover:opacity-80"
+          >
+            {zoomPct}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoomPct((z) => Math.min(200, z + 10))}
             className="p-1 rounded hover:opacity-75"
-            title="放大乐谱"
+            title="放大乐谱 (支持 Alt + 鼠标滚轮)"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
@@ -399,71 +590,6 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           isDark && forceLightPaper ? "force-light-paper" : ""
         }`}
       >
-        {/* Floating Note Action Bar */}
-        {selectedNote && popoverCoords && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              left: `${popoverCoords.x}px`,
-              top: `${popoverCoords.y}px`,
-            }}
-            className="no-print absolute z-30 -translate-x-1/2 rounded-xl px-2.5 py-1.5 bg-[#1C1B18] text-[#FAF8F5] shadow-xl flex items-center gap-2 text-xs whitespace-nowrap"
-          >
-            <span className="font-semibold px-1.5 text-[#E59838] mono-num">
-              {selectedNote.pitch} ({selectedNote.hand === "left" ? "左手" : "右手"})
-            </span>
-            <span className="w-px h-4 bg-white/20" />
-            <button
-              type="button"
-              onClick={() => {
-                const nextHand = selectedNote.hand === "left" ? "right" : "left";
-                onApplyPatch(
-                  { id: selectedNote.id, hand: nextHand },
-                  `已将 ${selectedNote.pitch} 移入${nextHand === "left" ? "左手" : "右手"}`
-                );
-              }}
-              className="px-2 py-1 rounded hover:bg-white/10 transition"
-            >
-              换左/右手
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onApplyPatch(
-                  { id: selectedNote.id, midi_offset: 1 },
-                  "已升高半音 (+1) (谱面已实时更新)"
-                )
-              }
-              className="px-2 py-1 rounded hover:bg-white/10 transition"
-            >
-              ♯ 升半音
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onApplyPatch(
-                  { id: selectedNote.id, midi_offset: -1 },
-                  "已降低半音 (-1) (谱面已实时更新)"
-                )
-              }
-              className="px-2 py-1 rounded hover:bg-white/10 transition"
-            >
-              ♭ 降半音
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onApplyPatch({ id: selectedNote.id, deleted: true }, `已删除音符 ${selectedNote.pitch}`);
-                onSelectNote(null);
-              }}
-              className="px-2 py-1 rounded text-red-400 hover:bg-red-500/20 inline-flex items-center gap-1 transition"
-            >
-              <Trash2 className="w-3 h-3" />
-              删除
-            </button>
-          </div>
-        )}
-
         {/* Score Sheet Typography Header */}
         <div className="flex items-end justify-between border-b pb-4 mb-5" style={{ borderColor: "rgba(128,125,118,0.2)" }}>
           <div>
@@ -483,26 +609,113 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           </div>
         </div>
 
-        {/* Live Playhead Cursor Line */}
-        {cursorCoords && (
+        {/* Zoomable Score Stage Wrapper */}
+        <div
+          style={{
+            minHeight:
+              baseStageHeight > 0 && previewScale !== 1
+                ? `${Math.round(baseStageHeight * previewScale)}px`
+                : undefined,
+          }}
+        >
           <div
-            className="no-print osmd-cursor-overlay absolute w-0.5 pointer-events-none z-10 transition-all duration-75"
+            ref={stageRef}
+            className="relative"
             style={{
-              left: `${cursorCoords.x}px`,
-              top: `${cursorCoords.y}px`,
-              height: `${cursorCoords.height}px`,
-              backgroundColor: "var(--accent-primary)",
+              transform: previewScale === 1 ? undefined : `scale(${previewScale})`,
+              transformOrigin: "top center",
             }}
-          />
-        )}
+          >
+            {/* Floating Note Action Bar */}
+            {selectedNote && popoverCoords && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  left: `${popoverCoords.x}px`,
+                  top: `${popoverCoords.y}px`,
+                }}
+                className="no-print absolute z-30 -translate-x-1/2 rounded-xl px-2.5 py-1.5 bg-[#1C1B18] text-[#FAF8F5] shadow-xl flex items-center gap-2 text-xs whitespace-nowrap"
+              >
+                <span className="font-semibold px-1.5 text-[#E59838] mono-num">
+                  {selectedNote.pitch} ({selectedNote.hand === "left" ? "左手" : "右手"})
+                </span>
+                <span className="w-px h-4 bg-white/20" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextHand = selectedNote.hand === "left" ? "right" : "left";
+                    onApplyPatch(
+                      { id: selectedNote.id, hand: nextHand },
+                      `已将 ${selectedNote.pitch} 移入${nextHand === "left" ? "左手" : "右手"}`
+                    );
+                  }}
+                  className="px-2 py-1 rounded hover:bg-white/10 transition"
+                >
+                  换左/右手
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onApplyPatch(
+                      { id: selectedNote.id, midi_offset: 1 },
+                      "已升高半音 (+1) (谱面已实时更新)"
+                    )
+                  }
+                  className="px-2 py-1 rounded hover:bg-white/10 transition"
+                >
+                  ♯ 升半音
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onApplyPatch(
+                      { id: selectedNote.id, midi_offset: -1 },
+                      "已降低半音 (-1) (谱面已实时更新)"
+                    )
+                  }
+                  className="px-2 py-1 rounded hover:bg-white/10 transition"
+                >
+                  ♭ 降半音
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onApplyPatch(
+                      { id: selectedNote.id, deleted: true },
+                      `已删除音符 ${selectedNote.pitch}`
+                    );
+                    onSelectNote(null);
+                  }}
+                  className="px-2 py-1 rounded text-red-400 hover:bg-red-500/20 inline-flex items-center gap-1 transition"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  删除
+                </button>
+              </div>
+            )}
 
-        {renderError ? (
-          <div className="p-6 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs">
-            五线谱渲染异常：{renderError}
+            {/* Live Playhead Cursor Line */}
+            {cursorCoords && (
+              <div
+                className="no-print osmd-cursor-overlay absolute w-0.5 pointer-events-none z-10"
+                style={{
+                  left: `${cursorCoords.x}px`,
+                  top: `${cursorCoords.y}px`,
+                  height: `${cursorCoords.height}px`,
+                  backgroundColor: "var(--accent-primary)",
+                }}
+              />
+            )}
+
+            {renderError ? (
+              <div className="p-6 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs">
+                五线谱渲染异常：{renderError}
+              </div>
+            ) : (
+              <div ref={osmdContainerRef} className="w-full min-h-[380px]" />
+            )}
           </div>
-        ) : (
-          <div ref={osmdContainerRef} className="w-full min-h-[380px]" />
-        )}
+        </div>
       </div>
     </main>
   );

@@ -131,11 +131,17 @@ export function secToMeasureBeat(
  */
 export function getMeasureSecRange(
   measure: number,
-  timeMap: TimeMapPoint[]
+  timeMap: TimeMapPoint[],
+  barQl = 4.0
 ): { startSec: number; endSec: number } | null {
   const firstIdx = timeMap.findIndex((p) => p.measure === measure);
   if (firstIdx === -1) {
-    return null;
+    if (timeMap.length === 0) return null;
+    const startQl = Math.max(0, (measure - 1) * barQl);
+    const endQl = measure * barQl;
+    const startSec = Math.max(0, qlToSec(startQl, timeMap));
+    const endSec = Math.max(startSec + 0.25, qlToSec(endQl, timeMap));
+    return { startSec, endSec };
   }
   let lastIdx = firstIdx;
   while (lastIdx + 1 < timeMap.length && timeMap[lastIdx + 1].measure === measure) {

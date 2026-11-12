@@ -175,7 +175,7 @@ export const TopPlayerBar: React.FC<TopPlayerBarProps> = ({
         </div>
 
         <div
-          className="h-8 p-0.5 rounded-lg border hidden xl:flex items-center gap-0.5"
+          className="h-8 p-0.5 rounded-lg border hidden md:flex items-center gap-0.5"
           style={{
             backgroundColor: "var(--bg-workbench)",
             borderColor: "var(--border-subtle)",
