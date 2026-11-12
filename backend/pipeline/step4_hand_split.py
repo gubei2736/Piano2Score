@@ -205,6 +205,19 @@ def split_hands(
 
         local_costs = [_local_state_cost(s) for s in range(num_states)]
 
+        prev_l_mean: Optional[float] = None
+        prev_r_mean: Optional[float] = None
+        next_l_mean: Optional[float] = None
+        next_r_mean: Optional[float] = None
+        if t > 0:
+            pl, pr = splits_meta[t - 1][best_states[t - 1]]
+            prev_l_mean = _mean_or_none(pl)
+            prev_r_mean = _mean_or_none(pr)
+        if t + 1 < num_clusters:
+            nl, nr = splits_meta[t + 1][best_states[t + 1]]
+            next_l_mean = _mean_or_none(nl)
+            next_r_mean = _mean_or_none(nr)
+
         for idx, note in enumerate(cluster):
             hand = "left" if idx < opt_s else "right"
             note["hand"] = hand
@@ -232,15 +245,36 @@ def split_hands(
             if existing_reason == "grace_candidate":
                 note["needs_review"] = True
             elif is_hand_ambiguous:
+                alt_hand = "right" if hand == "left" else "left"
                 note["needs_review"] = True
                 note["review_reason"] = "hand_ambiguous"
                 note["review_detail"] = (
                     f"左右手路径代价差 {rel_margin * 100:.1f}% (< 15%)，建议确认归属"
                 )
+                note["review_evidence"] = {
+                    "assigned_hand": hand,
+                    "alternative_hand": alt_hand,
+                    "best_left_cost": round(float(best_left), 3),
+                    "best_right_cost": round(float(best_right), 3),
+                    "relative_cost_margin": round(float(rel_margin), 4),
+                    "margin_threshold": float(cfg.margin_review_threshold),
+                    "left_context_mean_midi": round(prev_l_mean, 2) if prev_l_mean is not None else (round(next_l_mean, 2) if next_l_mean is not None else None),
+                    "right_context_mean_midi": round(prev_r_mean, 2) if prev_r_mean is not None else (round(next_r_mean, 2) if next_r_mean is not None else None),
+                    "distance_to_middle_c": int(note["midi"]) - 60,
+                    "audio_sufficient": False,
+                }
             elif is_low_conf:
                 note["needs_review"] = True
                 note["review_reason"] = "low_confidence"
                 note["review_detail"] = f"模型置信度 {p_conf:.2f} 偏低，建议听音核对"
+                note["review_evidence"] = {
+                    "p_conf": round(float(p_conf), 4),
+                    "confidence_threshold": float(cfg.confidence_review_threshold),
+                    "quant_dev_ql": round(float(note.get("quant_dev_ql", 0.0)), 4),
+                    "velocity": int(note.get("velocity", 72) or 72),
+                    "duration_ms": round(max(0.0, float(note["t_off"]) - float(note["t_on"])) * 1000.0, 1),
+                    "audio_sufficient": True,
+                }
             else:
                 note["needs_review"] = bool(note.get("needs_review", False))
 

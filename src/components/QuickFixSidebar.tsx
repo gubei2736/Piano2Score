@@ -120,9 +120,12 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
         endpoints: {
           listJobs: "GET /api/v1/jobs",
           getReviews: `GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=0`,
+          verifyNotesAudio: `POST /api/v1/jobs/${agentInfoSummary.jobId}/notes/verify`,
+          getReference: `GET /api/v1/jobs/${agentInfoSummary.jobId}/reference`,
           getNotes: `GET /api/v1/jobs/${agentInfoSummary.jobId}/notes`,
-          getAudioSlice: `GET /api/v1/jobs/${agentInfoSummary.jobId}/audio/slice?start_sec=0&end_sec=0.4`,
+          validateReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/validate`,
           resolveReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false`,
+          pollEvents: `GET /api/v1/jobs/${agentInfoSummary.jobId}/events?since=0`,
         },
       },
       null,
@@ -173,17 +176,17 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
     if (!configJson || !agentInfoSummary) return;
     const promptText = `请接管以下 Piano2Score 本地乐谱校对任务。所有 /api/v1/ 请求均需携带请求头 X-P2S-Token: ${agentInfoSummary.token}。
 
-请严格按以下高效流程执行：
-1. 获取待确认列表：
-   - 仅调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=0；仅当少量疑难音确实需要结合相邻声部上下文判断时，再单次拉取 ?context_measures=1 并本地复用。
-   - 禁止下载 /result 整份 MusicXML；抽查音符统一调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/notes?ids=...。
-2. 声学复核（按需抽检模糊音高/幽灵误检）：
-   - 调用 /audio/slice 时使用窄窗口 start_sec = max(0, onset_sec - 0.15), end_sec = onset_sec + 0.25（约 0.4s）做频谱核验即可；纯确认或左右手判断结合音高与周边音符直接决策。
-3. 一次性批量提交：
-   - 全部判断完成后只调用 1 次 POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false：
-     - expected_revision 填当前 revision，include_result 填 false
-     - decisions 每项为 {"id": "...", "action": "..."}（action 仅限 accept | delete | set_hand | transpose | keep_grace）
-     - 禁止分多批试探提交，禁止提交空 decisions。
+请严格按以下 3~4 步高效流程执行（禁止下载 /result 整谱，禁止手工批量拉 /audio/slice 自行算 FFT，禁止轮询阻塞 SSE）：
+1. 拉取待确认队列与服务端提案：
+   - 调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/reviews?context_measures=0（仅少数疑难声部需要更多相邻小节时再拉一次 ?context_measures=1 并复用）。
+   - 每条待确认音已附带 suggestion {action, confidence, audio_check_recommended, evidence, alternative}；其中 hand_ambiguous 属于单声道无法听音辨别的声部分配问题，直接结合 evidence 与上下文判定，严禁为此拉取音频。
+   - 如需同源历史参考，可调用 GET /api/v1/jobs/${agentInfoSummary.jobId}/reference（务必留意 trust_level 与 warning，仅作参考）。
+2. 批量获取服务端频谱证据（如需要声学核验）：
+   - 对 audio_check_recommended=true 的音（如低置信度/倚音候选），仅需调用 1 次 POST /api/v1/jobs/${agentInfoSummary.jobId}/notes/verify（传入 {"ids": [...]} 或省略 ids 一次校验全部待确认音），直接读取 F0/泛音 SNR、起音跃迁 dB 与 verdict，无需自行下载切片做 FFT。
+3. 预检与幂等批量提交：
+   - 先用本地脚本整合所有判断（按 OpenAPI oneOf 严格格式构造 decisions：accept | delete | set_hand(+hand) | transpose(+midi_offset) | keep_grace | patch）。
+   - 可先调用 POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/validate 零成本校验 unknown_ids 与 expected_revision。
+   - 携带请求头 Idempotency-Key 一次性调用 POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false（expected_revision 填当前 revision，include_result 填 false）。
 
 连接配置：
 ${configJson}`;

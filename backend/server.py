@@ -16,23 +16,27 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional, Union
 
 import psutil
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from backend.job_store import JobStore
+from backend.pipeline.audio_verify import analyze_slice_region
 from backend.pipeline.runner import (
+    compute_file_sha256,
     export_job_midi_from_state,
     extract_agent_reviews_context,
+    extract_reference_suggestions,
     requantize_from_state,
     resolve_agent_review_patches,
     run_full_pipeline,
+    verify_job_notes_audio,
 )
 from backend.pipeline.step0_audio_decode import AudioSecurityError, validate_audio_path
 from backend.pipeline.step1_transcribe import resolve_torch_device
@@ -63,20 +67,75 @@ class RequantizePayload(BaseModel):
     note_patches: list[NotePatchPayload] = Field(default_factory=list)
 
 
-class AgentReviewDecisionPayload(BaseModel):
+class AcceptDecision(BaseModel):
     id: str
-    action: Optional[Literal["accept", "delete", "set_hand", "transpose", "keep_grace", "patch"]] = None
-    hand: Optional[Literal["right", "left"]] = None
+    action: Literal["accept"]
+    accept_review: bool = True
+
+
+class DeleteDecision(BaseModel):
+    id: str
+    action: Literal["delete"]
+    deleted: bool = True
+    accept_review: bool = True
+
+
+class SetHandDecision(BaseModel):
+    id: str
+    action: Literal["set_hand"]
+    hand: Literal["left", "right"]
+    accept_review: bool = True
+
+
+class TransposeDecision(BaseModel):
+    id: str
+    action: Literal["transpose"]
+    midi_offset: int = Field(ge=-36, le=36)
+    accept_review: bool = True
+
+
+class KeepGraceDecision(BaseModel):
+    id: str
+    action: Literal["keep_grace"]
+    keep_grace: bool = True
+    accept_review: bool = True
+
+
+class PatchDecision(BaseModel):
+    id: str
+    action: Literal["patch"]
+    hand: Optional[Literal["left", "right"]] = None
     midi_offset: Optional[int] = Field(default=None, ge=-36, le=36)
     deleted: Optional[bool] = None
     keep_grace: Optional[bool] = None
     accept_review: Optional[bool] = None
 
 
+AgentReviewDecisionPayload = Annotated[
+    Union[
+        AcceptDecision,
+        DeleteDecision,
+        SetHandDecision,
+        TransposeDecision,
+        KeepGraceDecision,
+        PatchDecision,
+    ],
+    Field(discriminator="action"),
+]
+
+
 class AgentReviewResolvePayload(BaseModel):
     expected_revision: Optional[int] = None
     include_result: Optional[bool] = None
     decisions: list[AgentReviewDecisionPayload] = Field(default_factory=list)
+
+
+class NotesVerifyPayload(BaseModel):
+    ids: Optional[list[str]] = None
+    pre_sec: float = Field(default=0.12, ge=0.02, le=1.0)
+    post_sec: float = Field(default=0.28, ge=0.05, le=2.0)
+    include_spectral_peaks: bool = True
+    force_recompute: bool = False
 
 
 def _cleanup_agent_endpoint_file(data_dir: Optional[str | Path]) -> None:
@@ -255,11 +314,132 @@ def create_app(
         executor.submit(_execute_job_sync, rec.job_id)
         return {"job_id": rec.job_id, "status": rec.status}
 
+    def _load_job_state(job_id: str) -> tuple[Any, dict[str, Any]]:
+        rec = store.get_job(job_id)
+        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Persisted job state not found")
+        return rec, state
+
+    def _ensure_source_hash(state: dict[str, Any]) -> Optional[str]:
+        existing = state.get("source_audio_hash")
+        if existing:
+            return str(existing)
+        for cand_key in ("audio_path", "wav_path"):
+            p_str = state.get(cand_key)
+            if p_str:
+                computed = compute_file_sha256(p_str)
+                if computed:
+                    state["source_audio_hash"] = computed
+                    return computed
+        return None
+
+    def _conflict_response(
+        job_id: str,
+        state: dict[str, Any],
+        expected_revision: Optional[int],
+    ) -> JSONResponse:
+        latest = state.get("latest_result") or {}
+        notes_meta = latest.get("notes_metadata") or []
+        pending_count = sum(
+            1 for n in notes_meta if not n.get("deleted", False) and n.get("needs_review")
+        )
+        current_rev = int(state.get("revision") or 1)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": "revision_conflict",
+                "detail": f"Revision conflict: expected {expected_revision}, current {current_rev}",
+                "job_id": job_id,
+                "expected_revision": expected_revision,
+                "current_revision": current_rev,
+                "updated_at": state.get("updated_at") or latest.get("updated_at"),
+                "pending_review_count": pending_count,
+                "patches_by_id": state.get("patches_by_id") or {},
+            },
+        )
+
+    def _prepare_decisions(
+        state: dict[str, Any],
+        decisions: list[AgentReviewDecisionPayload],
+    ) -> dict[str, Any]:
+        latest = state.get("latest_result") or {}
+        notes_meta = latest.get("notes_metadata") or []
+        raw_notes = state.get("raw_notes") or []
+        known_ids = {str(n.get("id")) for n in notes_meta if n.get("id") is not None} | {
+            str(n.get("id")) for n in raw_notes if n.get("id") is not None
+        }
+        meta_by_id = {str(n.get("id")): n for n in notes_meta if n.get("id") is not None}
+        existing_patches = state.get("patches_by_id") or {}
+
+        resolved_patches: list[dict[str, Any]] = []
+        unknown_ids: list[str] = []
+        warnings: list[str] = []
+
+        for d in decisions:
+            if known_ids and d.id not in known_ids:
+                unknown_ids.append(d.id)
+                continue
+            prev = existing_patches.get(d.id, {})
+            patch: dict[str, Any] = {"id": d.id}
+            act = d.action
+            if act == "delete" or getattr(d, "deleted", None) is True:
+                patch["deleted"] = True
+            elif getattr(d, "deleted", None) is False:
+                patch["deleted"] = False
+
+            hand_val = getattr(d, "hand", None)
+            if hand_val in {"left", "right"}:
+                patch["hand"] = hand_val
+
+            offset_val = getattr(d, "midi_offset", None)
+            if offset_val is not None:
+                next_offset = int(prev.get("midi_offset", 0)) + int(offset_val)
+                patch["midi_offset"] = next_offset
+                cur_m = meta_by_id.get(d.id)
+                if cur_m is not None:
+                    base_midi = int(cur_m.get("midi", 60)) - int(prev.get("midi_offset", 0))
+                    if not (21 <= base_midi + next_offset <= 108):
+                        warnings.append(f"{d.id}: 移调后音高将超出钢琴音域 (A0-C8)，已自动钳位")
+
+            keep_grace_val = getattr(d, "keep_grace", None)
+            if act == "keep_grace" or keep_grace_val is True:
+                patch["keep_grace"] = True
+            elif keep_grace_val is False:
+                patch["keep_grace"] = False
+
+            accept_val = getattr(d, "accept_review", None)
+            patch["accept_review"] = False if accept_val is False else True
+            resolved_patches.append(patch)
+
+        return {
+            "resolved_patches": resolved_patches,
+            "unknown_ids": unknown_ids,
+            "warnings": warnings,
+        }
+
+    def _wants_sse(request: Request, since: Optional[int], stream: Optional[bool]) -> bool:
+        if since is not None or stream is False:
+            return False
+        if stream is True:
+            return True
+        accept = (request.headers.get("accept") or "").lower()
+        return "text/event-stream" in accept
+
     @app.get("/api/v1/jobs/{job_id}/events")
-    async def job_events(job_id: str, request: Request):
+    async def job_events(
+        job_id: str,
+        request: Request,
+        since: Optional[int] = Query(default=None, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+        stream: Optional[bool] = Query(default=None),
+    ):
         rec = store.get_job(job_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Job not found")
+
+        if not _wants_sse(request, since, stream):
+            return store.get_job_events(job_id, since=since or 0, limit=limit)
 
         q, history = store.subscribe(job_id)
 
@@ -267,7 +447,7 @@ def create_app(
             try:
                 for item in history:
                     yield {"event": item["event"], "data": json.dumps(item["data"], ensure_ascii=False)}
-                    if item["event"] in {"completed", "error"}:
+                    if item["event"] in {"completed", "error"} and rec.status in {"completed", "failed"}:
                         return
 
                 while True:
@@ -304,7 +484,15 @@ def create_app(
         return {"items": store.list_jobs()}
 
     @app.get("/api/v1/agent/events")
-    async def stream_agent_events(request: Request):
+    async def stream_agent_events(
+        request: Request,
+        since: Optional[int] = Query(default=None, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+        stream: Optional[bool] = Query(default=None),
+    ):
+        if not _wants_sse(request, since, stream):
+            return store.get_global_events(since=since or 0, limit=limit)
+
         q = store.subscribe_global()
 
         async def event_generator():
@@ -332,14 +520,28 @@ def create_app(
         context_measures: int = Query(default=1, ge=0, le=4),
         include_resolved: bool = Query(default=False),
     ):
-        rec = store.get_job(job_id)
-        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
-        if state is None:
-            raise HTTPException(status_code=404, detail="Persisted job state not found")
+        _, state = _load_job_state(job_id)
+        _ensure_source_hash(state)
         return extract_agent_reviews_context(
             state=state,
             context_measures=context_measures,
             include_resolved=include_resolved,
+        )
+
+    @app.get("/api/v1/jobs/{job_id}/reference")
+    def get_job_reference(
+        job_id: str,
+        only_finalized: bool = Query(default=False),
+    ):
+        _, target_state = _load_job_state(job_id)
+        _ensure_source_hash(target_state)
+        all_states = store.list_all_states()
+        for s in all_states:
+            _ensure_source_hash(s)
+        return extract_reference_suggestions(
+            target_state=target_state,
+            candidate_states=all_states,
+            only_finalized=only_finalized,
         )
 
     @app.get("/api/v1/jobs/{job_id}/notes")
@@ -402,56 +604,150 @@ def create_app(
             "notes": filtered,
         }
 
+    @app.post("/api/v1/jobs/{job_id}/notes/verify")
+    def verify_job_notes(job_id: str, payload: NotesVerifyPayload):
+        rec, state = _load_job_state(job_id)
+        wav_path = (
+            Path(rec.wav_path)
+            if (rec is not None and rec.wav_path)
+            else Path(state.get("wav_path") or (store.job_dir(job_id) / "decoded.wav"))
+        )
+        if not wav_path.is_file():
+            raise HTTPException(status_code=404, detail="Decoded WAV audio file not found")
+
+        next_state, verified, cache_mutated = verify_job_notes_audio(
+            state=state,
+            wav_path=wav_path,
+            note_ids=payload.ids,
+            pre_sec=payload.pre_sec,
+            post_sec=payload.post_sec,
+            include_spectral_peaks=payload.include_spectral_peaks,
+            force_recompute=payload.force_recompute,
+        )
+        if cache_mutated:
+            store.save_state_to_disk(job_id, next_state)
+
+        return {
+            "job_id": job_id,
+            "revision": int(next_state.get("revision") or 1),
+            "count": len(verified),
+            "verified_notes": verified,
+        }
+
+    @app.post("/api/v1/jobs/{job_id}/reviews/validate")
+    def validate_job_reviews(job_id: str, payload: AgentReviewResolvePayload):
+        _, state = _load_job_state(job_id)
+        current_rev = int(state.get("revision") or 1)
+        if payload.expected_revision is not None and current_rev != payload.expected_revision:
+            return _conflict_response(job_id, state, payload.expected_revision)
+
+        prep = _prepare_decisions(state, payload.decisions)
+        resolved_patches = prep["resolved_patches"]
+        unknown_ids = prep["unknown_ids"]
+        warnings = prep["warnings"]
+
+        latest = state.get("latest_result") or {}
+        notes_meta = latest.get("notes_metadata") or []
+        meta_by_id = {str(n.get("id")): n for n in notes_meta if n.get("id") is not None}
+        prev_patches = state.get("patches_by_id") or {}
+
+        pending_ids = {
+            str(n.get("id"))
+            for n in notes_meta
+            if not n.get("deleted", False) and n.get("needs_review")
+        }
+        would_rerender = False
+        would_resolve_count = 0
+        for p in resolved_patches:
+            nid = str(p["id"])
+            cur = meta_by_id.get(nid)
+            if cur is None:
+                would_rerender = True
+                would_resolve_count += 1
+                continue
+            if p.get("deleted") is not None and bool(p["deleted"]) != bool(cur.get("deleted", False)):
+                would_rerender = True
+                would_resolve_count += 1
+            elif p.get("hand") in {"left", "right"} and p["hand"] != cur.get("hand"):
+                would_rerender = True
+                would_resolve_count += 1
+            elif isinstance(p.get("midi_offset"), (int, float)) and int(p["midi_offset"]) != int(
+                (prev_patches.get(nid) or {}).get("midi_offset", 0)
+            ):
+                would_rerender = True
+                would_resolve_count += 1
+            elif p.get("keep_grace") is True and (
+                not bool(cur.get("is_grace", False)) or bool(cur.get("deleted", False))
+            ):
+                would_rerender = True
+                would_resolve_count += 1
+            elif (
+                (p.get("accept_review") is True and nid in pending_ids)
+                or (p.get("accept_review") is False and nid not in pending_ids)
+            ):
+                would_resolve_count += 1
+
+            if p.get("accept_review") is True or p.get("deleted") is True:
+                pending_ids.discard(nid)
+
+        return {
+            "valid": len(unknown_ids) == 0,
+            "job_id": job_id,
+            "current_revision": current_rev,
+            "expected_revision_ok": True,
+            "no_op": would_resolve_count == 0 and len(unknown_ids) == 0,
+            "would_rerender": would_rerender,
+            "would_resolve_count": would_resolve_count,
+            "estimated_pending_count": len(pending_ids),
+            "unknown_ids": unknown_ids,
+            "warnings": warnings,
+        }
+
     @app.post("/api/v1/jobs/{job_id}/reviews/resolve")
     def resolve_job_reviews(
         job_id: str,
         payload: AgentReviewResolvePayload,
         include_result: bool = Query(default=True),
+        idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     ):
-        rec = store.get_job(job_id)
-        state = rec.state if (rec is not None and rec.state is not None) else store.load_state_from_disk(job_id)
-        if state is None:
-            raise HTTPException(status_code=404, detail="Persisted job state not found")
+        want_full = (
+            payload.include_result if payload.include_result is not None else include_result
+        )
+        req_hash = hashlib.sha256(
+            json.dumps(
+                {"body": payload.model_dump(mode="json"), "want_full": want_full},
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        if idempotency_key:
+            cached = store.get_idempotent(job_id, idempotency_key)
+            if cached is not None:
+                prev_hash, prev_status, prev_body = cached
+                if prev_hash != req_hash:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Idempotency-Key reused with different request payload",
+                    )
+                return JSONResponse(
+                    status_code=prev_status,
+                    content={**prev_body, "idempotent_replay": True},
+                )
+
+        _, state = _load_job_state(job_id)
 
         current_rev = int(state.get("revision") or 1)
         if payload.expected_revision is not None and current_rev != payload.expected_revision:
+            return _conflict_response(job_id, state, payload.expected_revision)
+
+        prep = _prepare_decisions(state, payload.decisions)
+        if prep["unknown_ids"]:
             raise HTTPException(
-                status_code=409,
-                detail=f"Revision conflict: expected {payload.expected_revision}, current {current_rev}",
+                status_code=422,
+                detail=f"Unknown note ids: {', '.join(prep['unknown_ids'])}",
             )
-
-        existing_patches = state.get("patches_by_id") or {}
-        resolved_patches: list[dict[str, Any]] = []
-        for d in payload.decisions:
-            prev = existing_patches.get(d.id, {})
-            patch: dict[str, Any] = {"id": d.id}
-            act = d.action
-            if act == "delete" or d.deleted is True:
-                patch["deleted"] = True
-            elif d.deleted is False:
-                patch["deleted"] = False
-
-            if act == "set_hand":
-                if d.hand not in {"left", "right"}:
-                    raise HTTPException(status_code=422, detail=f"hand is required for action=set_hand ({d.id})")
-                patch["hand"] = d.hand
-            elif d.hand in {"left", "right"}:
-                patch["hand"] = d.hand
-
-            if act == "transpose":
-                if d.midi_offset is None:
-                    raise HTTPException(status_code=422, detail=f"midi_offset is required for action=transpose ({d.id})")
-                patch["midi_offset"] = int(prev.get("midi_offset", 0)) + int(d.midi_offset)
-            elif d.midi_offset is not None:
-                patch["midi_offset"] = int(prev.get("midi_offset", 0)) + int(d.midi_offset)
-
-            if act == "keep_grace" or d.keep_grace is True:
-                patch["keep_grace"] = True
-            elif d.keep_grace is False:
-                patch["keep_grace"] = False
-
-            patch["accept_review"] = False if d.accept_review is False else True
-            resolved_patches.append(patch)
+        resolved_patches = prep["resolved_patches"]
 
         next_state, result, changed, rerendered = resolve_agent_review_patches(
             state=state,
@@ -471,27 +767,24 @@ def create_app(
         resolved_count = len(resolved_patches) if changed else 0
 
         if changed:
-            store.publish_global(
-                "job_updated",
-                {
-                    "job_id": job_id,
-                    "revision": next_state.get("revision"),
-                    "updated_at": next_state.get("updated_at"),
-                    "pending_review_count": pending_count,
-                    "source": "agent_resolve",
-                    "resolved_count": resolved_count,
-                },
-            )
+            event_payload = {
+                "job_id": job_id,
+                "revision": next_state.get("revision"),
+                "updated_at": next_state.get("updated_at"),
+                "pending_review_count": pending_count,
+                "source": "agent_resolve",
+                "resolved_count": resolved_count,
+                "rerendered": rerendered,
+            }
+            store.publish_event(job_id, "review_resolved", event_payload)
+            store.publish_global("job_updated", event_payload)
 
-        want_full = (
-            payload.include_result if payload.include_result is not None else include_result
-        )
         if not want_full:
             touched_ids = {str(p["id"]) for p in resolved_patches}
             updated_notes = [
                 n for n in result.get("notes_metadata", []) if str(n.get("id")) in touched_ids
             ]
-            return {
+            body = {
                 "job_id": job_id,
                 "revision": result.get("revision"),
                 "updated_at": result.get("updated_at"),
@@ -499,17 +792,23 @@ def create_app(
                 "pending_review_count": pending_count,
                 "no_op": not changed,
                 "rerendered": rerendered,
+                "warnings": prep["warnings"],
                 "patches_by_id": next_state.get("patches_by_id", {}),
                 "updated_notes": updated_notes,
             }
+        else:
+            body = {
+                **result,
+                "resolved_count": resolved_count,
+                "pending_review_count": pending_count,
+                "no_op": not changed,
+                "rerendered": rerendered,
+                "warnings": prep["warnings"],
+            }
 
-        return {
-            **result,
-            "resolved_count": resolved_count,
-            "pending_review_count": pending_count,
-            "no_op": not changed,
-            "rerendered": rerendered,
-        }
+        if idempotency_key:
+            store.save_idempotent(job_id, idempotency_key, req_hash, 200, body)
+        return body
 
     @app.post("/api/v1/jobs/{job_id}/requantize")
     def requantize(job_id: str, payload: RequantizePayload):
@@ -536,16 +835,15 @@ def create_app(
             for n in result.get("notes_metadata", [])
             if not n.get("deleted", False) and n.get("needs_review")
         )
-        store.publish_global(
-            "job_updated",
-            {
-                "job_id": job_id,
-                "revision": next_state.get("revision"),
-                "updated_at": next_state.get("updated_at"),
-                "pending_review_count": pending_count,
-                "source": "requantize",
-            },
-        )
+        evt_data = {
+            "job_id": job_id,
+            "revision": next_state.get("revision"),
+            "updated_at": next_state.get("updated_at"),
+            "pending_review_count": pending_count,
+            "source": "requantize",
+        }
+        store.publish_event(job_id, "requantized", evt_data)
+        store.publish_global("job_updated", evt_data)
         return result
 
     @app.get("/api/v1/jobs/{job_id}/audio")
@@ -566,6 +864,7 @@ def create_app(
         job_id: str,
         start_sec: float = Query(default=0.0, ge=0.0),
         end_sec: float = Query(default=5.0, gt=0.0),
+        analyze: bool = Query(default=False),
     ):
         import numpy as np
         import scipy.io.wavfile as wavfile
@@ -576,6 +875,31 @@ def create_app(
         wav_path = Path(rec.wav_path) if rec.wav_path else store.job_dir(job_id) / "decoded.wav"
         if not wav_path.is_file():
             raise HTTPException(status_code=404, detail="Decoded WAV audio file not found")
+
+        if analyze:
+            state = rec.state if rec.state is not None else store.load_state_from_disk(job_id)
+            notes_in_region: list[dict[str, Any]] = []
+            if state:
+                latest = state.get("latest_result") or {}
+                raw_by_id = {str(n["id"]): n for n in state.get("raw_notes", [])}
+                for n in latest.get("notes_metadata") or []:
+                    if n.get("deleted", False):
+                        continue
+                    nid = str(n.get("id"))
+                    raw = raw_by_id.get(nid, {})
+                    t_on = float(raw.get("t_on", n.get("onset_sec", 0.0)))
+                    if start_sec - 0.05 <= t_on <= end_sec + 0.05:
+                        notes_in_region.append({**n, "t_on": t_on, "t_off": raw.get("t_off", t_on + 0.25)})
+            try:
+                analysis = analyze_slice_region(
+                    wav_path=wav_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    notes_in_region=notes_in_region,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {"job_id": job_id, **analysis}
 
         framerate, data = wavfile.read(str(wav_path), mmap=True)
         nframes = int(data.shape[0]) if hasattr(data, "shape") else len(data)

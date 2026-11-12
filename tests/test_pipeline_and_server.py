@@ -1239,3 +1239,206 @@ def test_refine_pedal_intervals_stitching_and_pruning() -> None:
     assert refined[1] == {"start_sec": 2.0, "end_sec": 2.95}
     assert refined[2]["start_sec"] == 9.18
     assert refined[2]["end_sec"] <= 12.1
+
+
+def test_agent_api_p0_p1_p2_architecture_upgrade(tmp_path: Path) -> None:
+    # Seed two jobs from the exact same WAV audio to verify P2 source_audio_hash lineage
+    dir_a, job_a = _seed_agent_test_job(tmp_path, job_id="job_ref_src")
+    token = "arch_token_555"
+    app = create_app(data_dir=dir_a, auth_token=token)
+    headers = {"X-P2S-Token": token}
+
+    # Copy job_a directory state & wav as job_b with same audio bytes and fresh pending state
+    import copy
+
+    store = app.state.job_store
+    state_a = store.load_state_from_disk(job_a)
+    assert state_a is not None
+    job_b = "job_ref_dst"
+    wav_b = store.job_dir(job_b) / "decoded.wav"
+    wav_b.write_bytes(Path(state_a["wav_path"]).read_bytes())
+    state_b = copy.deepcopy(state_a)
+    state_b["job_id"] = job_b
+    state_b["wav_path"] = str(wav_b)
+    state_b["audio_path"] = str(wav_b)
+    state_b["latest_result"]["job_id"] = job_b
+    store.save_state_to_disk(job_b, state_b)
+
+    with TestClient(app) as client:
+        # P0: OpenAPI exposes discriminated union oneOf on AgentReviewResolvePayload decisions
+        openapi = client.get("/openapi.json").json()
+        resolve_ref = (
+            openapi["paths"]["/api/v1/jobs/{job_id}/reviews/resolve"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["$ref"]
+        ).split("/")[-1]
+        dec_schema = openapi["components"]["schemas"][resolve_ref]["properties"]["decisions"]["items"]
+        assert "discriminator" in dec_schema
+        assert dec_schema["discriminator"]["propertyName"] == "action"
+        assert "oneOf" in dec_schema
+
+        # Missing required hand for set_hand is caught cleanly by Pydantic 422 before hitting handler logic
+        bad_hand = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/resolve",
+            headers=headers,
+            json={"decisions": [{"id": "n_review_split", "action": "set_hand"}]},
+        )
+        assert bad_hand.status_code == 422
+
+        # P0: Pending items expose suggestion {action, confidence, evidence, alternative}
+        rev_b = client.get(f"/api/v1/jobs/{job_b}/reviews?context_measures=0", headers=headers).json()
+        assert rev_b["source_audio_hash"] is not None
+        by_id_b = {n["id"]: n for n in rev_b["pending_notes"]}
+        split_sugg = by_id_b["n_review_split"]["suggestion"]
+        assert split_sugg["action"] in {"accept", "set_hand", "delete", "keep_grace", "transpose"}
+        assert "evidence" in split_sugg and "alternative" in split_sugg
+        if by_id_b["n_review_split"]["review_reason"] == "hand_ambiguous":
+            assert split_sugg["audio_check_recommended"] is False
+        else:
+            assert split_sugg["audio_check_recommended"] is True
+
+        # Explicitly verify hand_ambiguous suggestion omits audio checks (mono cannot separate hands)
+        from backend.pipeline.runner import extract_agent_reviews_context
+        hand_ctx_state = copy.deepcopy(state_b)
+        for nm in hand_ctx_state["latest_result"]["notes_metadata"]:
+            if nm["id"] == "n_review_split":
+                nm["review_reason"] = "hand_ambiguous"
+                nm["review_evidence"] = {"relative_cost_margin": 0.04, "assigned_hand": "right"}
+        hand_rev = extract_agent_reviews_context(hand_ctx_state, context_measures=0)
+        hand_item = next(n for n in hand_rev["pending_notes"] if n["id"] == "n_review_split")
+        assert hand_item["suggestion"]["audio_check_recommended"] is False
+        assert hand_item["suggestion"]["evidence"]["audio_sufficient"] is False
+        assert hand_item["suggestion"]["alternative"]["action"] == "set_hand"
+
+        # P1: POST /notes/verify computes cached acoustic spectral evidence & surfaces in /reviews
+        verify_1 = client.post(
+            f"/api/v1/jobs/{job_b}/notes/verify",
+            headers=headers,
+            json={"ids": ["n_review_pitch", "n_review_split"]},
+        )
+        assert verify_1.status_code == 200
+        v_body_1 = verify_1.json()
+        assert v_body_1["count"] == 2
+        assert all(not item["cached"] for item in v_body_1["verified_notes"])
+        assert all("f0_snr_db" in item["spectral"] and "verdict" in item["spectral"] for item in v_body_1["verified_notes"])
+
+        # Subsequent /reviews automatically includes cached spectral verification inside suggestion.evidence
+        rev_after_v = client.get(f"/api/v1/jobs/{job_b}/reviews?context_measures=0", headers=headers).json()
+        by_id_after_v = {n["id"]: n for n in rev_after_v["pending_notes"]}
+        assert "spectral_verification" in by_id_after_v["n_review_pitch"]["suggestion"]["evidence"]
+
+        verify_2 = client.post(
+            f"/api/v1/jobs/{job_b}/notes/verify",
+            headers=headers,
+            json={"ids": ["n_review_pitch"]},
+        )
+        assert verify_2.status_code == 200
+        assert verify_2.json()["verified_notes"][0]["cached"] is True
+
+        # audio/slice?analyze=1 returns JSON peaks instead of raw WAV bytes
+        analyze_resp = client.get(
+            f"/api/v1/jobs/{job_b}/audio/slice?start_sec=0.8&end_sec=1.3&analyze=true",
+            headers=headers,
+        )
+        assert analyze_resp.status_code == 200
+        analyze_json = analyze_resp.json()
+        assert "peaks" in analyze_json and "note_checks" in analyze_json
+
+        # P1: /reviews/validate performs zero-mutation dry run & detects unknown IDs
+        val_bad = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/validate",
+            headers=headers,
+            json={"expected_revision": 1, "decisions": [{"id": "nonexistent_999", "action": "accept"}]},
+        )
+        assert val_bad.status_code == 200
+        assert val_bad.json()["valid"] is False
+        assert "nonexistent_999" in val_bad.json()["unknown_ids"]
+
+        val_ok = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/validate",
+            headers=headers,
+            json={
+                "expected_revision": 1,
+                "decisions": [
+                    {"id": "n_review_split", "action": "set_hand", "hand": "left"},
+                    {"id": "n_review_pitch", "action": "accept"},
+                ],
+            },
+        )
+        assert val_ok.status_code == 200
+        assert val_ok.json()["valid"] is True
+        assert val_ok.json()["would_rerender"] is True
+        assert val_ok.json()["estimated_pending_count"] == 0
+        # Ensure /validate did not mutate revision
+        assert client.get(f"/api/v1/jobs/{job_a}/reviews?context_measures=0", headers=headers).json()["revision"] == 1
+
+        # P1: Rich 409 conflict payload on revision mismatch
+        conflict_resp = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/resolve",
+            headers=headers,
+            json={"expected_revision": 99, "decisions": [{"id": "n_review_split", "action": "accept"}]},
+        )
+        assert conflict_resp.status_code == 409
+        c_json = conflict_resp.json()
+        assert c_json["code"] == "revision_conflict"
+        assert c_json["current_revision"] == 1
+        assert "patches_by_id" in c_json
+
+        # P1: Idempotency-Key safely replays identical resolve & rejects mismatched payload reuse
+        idem_headers = {**headers, "Idempotency-Key": "batch-key-001"}
+        res_1 = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/resolve?include_result=false",
+            headers=idem_headers,
+            json={
+                "expected_revision": 1,
+                "decisions": [
+                    {"id": "n_review_split", "action": "set_hand", "hand": "left"},
+                    {"id": "n_review_pitch", "action": "accept"},
+                ],
+            },
+        )
+        assert res_1.status_code == 200
+        assert res_1.json()["revision"] == 2
+
+        replay = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/resolve?include_result=false",
+            headers=idem_headers,
+            json={
+                "expected_revision": 1,
+                "decisions": [
+                    {"id": "n_review_split", "action": "set_hand", "hand": "left"},
+                    {"id": "n_review_pitch", "action": "accept"},
+                ],
+            },
+        )
+        assert replay.status_code == 200
+        assert replay.json()["idempotent_replay"] is True
+        assert replay.json()["revision"] == 2
+
+        reuse_conflict = client.post(
+            f"/api/v1/jobs/{job_a}/reviews/resolve?include_result=false",
+            headers=idem_headers,
+            json={"expected_revision": 2, "decisions": [{"id": "n_review_pitch", "action": "delete"}]},
+        )
+        assert reuse_conflict.status_code == 422
+
+        # P2: Non-blocking /jobs/{id}/events & /agent/events return review_resolved + since cursor
+        ev_all = client.get(f"/api/v1/jobs/{job_a}/events?since=0", headers=headers)
+        assert ev_all.status_code == 200
+        ev_body = ev_all.json()
+        assert any(e["event"] == "review_resolved" for e in ev_body["events"])
+        next_since = ev_body["next_since"]
+        ev_tail = client.get(f"/api/v1/jobs/{job_a}/events?since={next_since}", headers=headers).json()
+        assert ev_tail["events"] == []
+
+        glob_ev = client.get("/api/v1/agent/events", headers=headers)
+        assert glob_ev.status_code == 200
+        assert any(e["event"] == "job_updated" for e in glob_ev.json()["events"])
+
+        # P2: /reference finds finalized same-source job_a as explicit reference for job_b
+        ref_resp = client.get(f"/api/v1/jobs/{job_b}/reference?only_finalized=true", headers=headers)
+        assert ref_resp.status_code == 200
+        refs = ref_resp.json()["references"]
+        assert len(refs) == 1
+        assert refs[0]["source_job_id"] == job_a
+        assert refs[0]["trust_level"] == "finalized"
+        assert refs[0]["matched_count"] >= 2

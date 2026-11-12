@@ -756,6 +756,7 @@ def build_musicxml_and_metadata(
                 "is_grace": is_grace,
                 "review_reason": item.get("review_reason"),
                 "review_detail": item.get("review_detail"),
+                "review_evidence": item.get("review_evidence"),
                 "deleted": False,
             }
         )

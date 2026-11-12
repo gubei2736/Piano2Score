@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from backend.pipeline.audio_verify import analyze_note_spectrum, analyze_slice_region
 from backend.pipeline.step0_audio_decode import decode_audio_to_wav
 from backend.pipeline.step1_transcribe import refine_pedal_intervals, transcribe_audio
 from backend.pipeline.step2_beat_track import (
@@ -19,6 +21,18 @@ from backend.pipeline.step4_hand_split import split_hands
 from backend.pipeline.step5_to_xml import build_musicxml_and_metadata, export_split_midi_bytes
 
 ProgressCallback = Callable[[str, int, str], None]
+
+
+def compute_file_sha256(path: str | Path) -> Optional[str]:
+    """Compute SHA-256 hex digest of an audio file for source-lineage matching."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _coalesce_float(val: Any, default: float) -> float:
@@ -138,12 +152,14 @@ def run_full_pipeline(
         title=title,
     )
     acc_conf = _compute_acc_confidence(split_notes)
+    source_audio_hash = compute_file_sha256(src_path) or compute_file_sha256(wav_path)
 
     now_ts = round(time.time(), 3)
     result = {
         "job_id": job_id,
         "title": title,
         "audio_filename": src_path.name,
+        "source_audio_hash": source_audio_hash,
         "detected_key": detected_key,
         "key_is_heuristic": True,
         "detected_time_signature": detected_ts,
@@ -170,6 +186,7 @@ def run_full_pipeline(
         "audio_filename": src_path.name,
         "audio_path": str(src_path),
         "wav_path": str(wav_path),
+        "source_audio_hash": source_audio_hash,
         "duration_sec": round(duration_sec, 4),
         "quantize_grid": quantize_grid,
         "simplicity_mode": simplicity_mode,
@@ -487,6 +504,368 @@ def export_job_midi_from_state(state: dict[str, Any]) -> bytes:
     )
 
 
+def _detect_simultaneous_overtone_parent(
+    note: dict[str, Any],
+    vel: int,
+    active_notes: list[dict[str, Any]],
+    raw_by_id: dict[str, dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Find a louder contemporaneous note an octave/twelfth below (harmonic ghost clue)."""
+    nid = str(note.get("id"))
+    midi = int(note.get("midi", 60))
+    t_on = float(note.get("onset_sec", 0.0))
+    for other in active_notes:
+        oid = str(other.get("id"))
+        if oid == nid:
+            continue
+        dt = abs(float(other.get("onset_sec", 0.0)) - t_on)
+        if dt > 0.055:
+            continue
+        interval = midi - int(other.get("midi", 60))
+        if interval not in {12, 19, 24}:
+            continue
+        o_raw = raw_by_id.get(oid, {})
+        o_vel = int(o_raw.get("velocity", other.get("velocity", 72)) or 72)
+        if o_vel >= max(vel + 18, int(round(vel * 1.35))):
+            return {
+                "parent_id": oid,
+                "parent_pitch": other.get("pitch"),
+                "parent_midi": int(other.get("midi", 60)),
+                "parent_velocity": o_vel,
+                "interval_semitones": interval,
+            }
+    return None
+
+
+def _build_review_suggestion(
+    m: dict[str, Any],
+    raw: dict[str, Any],
+    active_notes: list[dict[str, Any]],
+    raw_by_id: dict[str, dict[str, Any]],
+    cached_spectral: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Synthesize structured suggestion {action, ..., confidence, evidence, alternative}."""
+    reason = str(m.get("review_reason") or "")
+    hand = str(m.get("hand") or "right")
+    alt_hand = "right" if hand == "left" else "left"
+    midi = int(m.get("midi", 60))
+    t_on = float(raw.get("t_on", m.get("onset_sec", 0.0)))
+    t_off = float(raw.get("t_off", t_on + 0.25))
+    vel = int(raw.get("velocity", 72) or 72)
+    p_conf = _coalesce_float(m.get("confidence", raw.get("p_conf")), 0.8)
+    base_ev = dict(m.get("review_evidence") or {})
+    if cached_spectral:
+        base_ev["spectral_verification"] = {
+            "verdict": cached_spectral.get("verdict"),
+            "f0_snr_db": cached_spectral.get("f0_snr_db"),
+            "harmonic_snr_db": cached_spectral.get("harmonic_snr_db"),
+            "onset_jump_db": cached_spectral.get("onset_jump_db"),
+            "rms_db": cached_spectral.get("rms_db"),
+            "suboctave_stronger": cached_spectral.get("suboctave_stronger"),
+            "reason": cached_spectral.get("reason"),
+        }
+
+    if reason == "hand_ambiguous":
+        margin = _coalesce_float(base_ev.get("relative_cost_margin"), 0.08)
+        base_ev.setdefault("assigned_hand", hand)
+        base_ev.setdefault("alternative_hand", alt_hand)
+        base_ev.setdefault("distance_to_middle_c", midi - 60)
+        base_ev["audio_sufficient"] = False
+        conf = round(min(0.88, max(0.51, 0.52 + 0.8 * margin)), 3)
+        alt_label = "左手" if alt_hand == "left" else "右手"
+        return {
+            "action": "accept",
+            "hand": hand,
+            "confidence": conf,
+            "audio_check_recommended": False,
+            "evidence": base_ev,
+            "alternative": {
+                "action": "set_hand",
+                "hand": alt_hand,
+                "reason": f"若结合上下文声部旋律线更连续则改分至{alt_label}（单声道音频无法区分左右手）",
+            },
+        }
+
+    if reason == "grace_candidate" or bool(m.get("is_grace", False)):
+        dur_ms = _coalesce_float(base_ev.get("duration_ms"), max(0.0, t_off - t_on) * 1000.0)
+        vel_ratio = _coalesce_float(base_ev.get("velocity_ratio"), 0.65)
+        base_ev.setdefault("duration_ms", round(dur_ms, 1))
+        base_ev.setdefault("grace_velocity", vel)
+        base_ev.setdefault("velocity_ratio", round(vel_ratio, 3))
+        base_ev.setdefault("audio_sufficient", True)
+
+        spec_verdict = (cached_spectral or {}).get("verdict")
+        likely_ghost = (
+            spec_verdict == "likely_ghost"
+            or (spec_verdict != "likely_real" and (vel < 20 or vel_ratio < 0.32 or dur_ms < 22.0))
+        )
+        if likely_ghost:
+            conf = 0.78 if spec_verdict == "likely_ghost" else 0.66
+            return {
+                "action": "delete",
+                "confidence": conf,
+                "audio_check_recommended": cached_spectral is None,
+                "evidence": base_ev,
+                "alternative": {
+                    "action": "keep_grace",
+                    "reason": "若频谱中可确认独立前倚音起音峰则保留为装饰音",
+                },
+            }
+
+        conf = 0.84 if spec_verdict == "likely_real" else round(min(0.85, max(0.58, 0.55 + 0.25 * vel_ratio)), 3)
+        return {
+            "action": "keep_grace",
+            "confidence": conf,
+            "audio_check_recommended": cached_spectral is None,
+            "evidence": base_ev,
+            "alternative": {
+                "action": "delete",
+                "reason": "若仅为主音共振或机械触键杂音则删除",
+            },
+        }
+
+    overtone = _detect_simultaneous_overtone_parent(m, vel, active_notes, raw_by_id)
+    base_ev.setdefault("p_conf", round(p_conf, 4))
+    base_ev.setdefault("velocity", vel)
+    base_ev.setdefault("duration_ms", round(max(0.0, t_off - t_on) * 1000.0, 1))
+    base_ev.setdefault("audio_sufficient", True)
+    if overtone:
+        base_ev["overtone_candidate"] = overtone
+
+    spec_verdict = (cached_spectral or {}).get("verdict")
+    if spec_verdict == "likely_ghost" or (
+        spec_verdict != "likely_real"
+        and ((overtone is not None and (p_conf < 0.68 or vel < 36)) or (p_conf < 0.52 and vel < 28))
+    ):
+        conf = 0.82 if spec_verdict == "likely_ghost" else 0.68
+        alt_obj: dict[str, Any] = {
+            "action": "accept",
+            "reason": "若确有独立琴弦起音与基频峰则予以保留",
+        }
+        if overtone and overtone.get("interval_semitones") in {12, 24}:
+            alt_obj["transpose_hint_midi_offset"] = -int(overtone["interval_semitones"])
+        return {
+            "action": "delete",
+            "confidence": conf,
+            "audio_check_recommended": cached_spectral is None,
+            "evidence": base_ev,
+            "alternative": alt_obj,
+        }
+
+    conf = 0.85 if spec_verdict == "likely_real" else round(min(0.84, max(0.52, p_conf)), 3)
+    return {
+        "action": "accept",
+        "confidence": conf,
+        "audio_check_recommended": cached_spectral is None,
+        "evidence": base_ev,
+        "alternative": {
+            "action": "delete",
+            "reason": "若经 /notes/verify 或窄窗频谱核验基频明显缺失则删除",
+        },
+    }
+
+
+def verify_job_notes_audio(
+    state: dict[str, Any],
+    wav_path: Path,
+    note_ids: Optional[list[str]] = None,
+    pre_sec: float = 0.12,
+    post_sec: float = 0.28,
+    include_spectral_peaks: bool = True,
+    force_recompute: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Compute and cache spectral verification evidence for pending/requested notes."""
+    import scipy.io.wavfile as wavfile
+
+    latest = state.get("latest_result") or {}
+    notes_meta = latest.get("notes_metadata") or []
+    raw_by_id = {str(n["id"]): n for n in state.get("raw_notes", [])}
+    cache: dict[str, dict[str, Any]] = dict(state.get("audio_verification_cache") or {})
+
+    wanted = {str(i).strip() for i in note_ids if str(i).strip()} if note_ids else None
+    targets: list[dict[str, Any]] = []
+    for n in notes_meta:
+        if n.get("deleted", False):
+            continue
+        nid = str(n.get("id"))
+        if wanted is not None:
+            if nid in wanted:
+                targets.append(n)
+        elif n.get("needs_review"):
+            targets.append(n)
+
+    if not targets:
+        return state, [], False
+
+    framerate: Optional[int] = None
+    data: Any = None
+    nframes = 0
+    cache_mutated = False
+    verified: list[dict[str, Any]] = []
+
+    for n in targets:
+        nid = str(n["id"])
+        raw = raw_by_id.get(nid, {})
+        t_on = float(raw.get("t_on", n.get("onset_sec", 0.0)))
+        t_off = float(raw.get("t_off", t_on + 0.25))
+        midi = int(n.get("midi", 60))
+        sig_key = f"{round(t_on, 4)}:{midi}"
+
+        cached_entry = None if force_recompute else cache.get(nid)
+        if cached_entry and cached_entry.get("_sig") == sig_key:
+            spec = {k: v for k, v in cached_entry.items() if k != "_sig"}
+            is_cached = True
+        else:
+            if data is None:
+                framerate, data = wavfile.read(str(wav_path), mmap=True)
+                nframes = int(data.shape[0]) if hasattr(data, "shape") else len(data)
+                if nframes <= 0 or framerate <= 0:
+                    raise ValueError("Decoded WAV file has zero frames")
+            spec = analyze_note_spectrum(
+                data=data,
+                framerate=int(framerate),
+                nframes=nframes,
+                midi=midi,
+                t_on=t_on,
+                t_off=t_off,
+                pre_sec=pre_sec,
+                post_sec=post_sec,
+                include_spectral_peaks=include_spectral_peaks,
+                is_grace=bool(n.get("is_grace", False)),
+            )
+            cache[nid] = {**spec, "_sig": sig_key}
+            cache_mutated = True
+            is_cached = False
+
+        verified.append(
+            {
+                "id": nid,
+                "pitch": n.get("pitch"),
+                "midi": midi,
+                "onset_sec": round(t_on, 4),
+                "review_reason": n.get("review_reason"),
+                "cached": is_cached,
+                "spectral": spec,
+            }
+        )
+
+    if cache_mutated:
+        next_state = copy.deepcopy(state)
+        next_state["audio_verification_cache"] = cache
+        return next_state, verified, True
+    return state, verified, False
+
+
+def extract_reference_suggestions(
+    target_state: dict[str, Any],
+    candidate_states: list[dict[str, Any]],
+    only_finalized: bool = False,
+) -> dict[str, Any]:
+    """Match notes against same-source-audio historical jobs for explicit lineage reference."""
+    target_job_id = str(target_state.get("job_id") or "")
+    target_hash = target_state.get("source_audio_hash")
+    target_latest = target_state.get("latest_result") or {}
+    target_notes = [n for n in (target_latest.get("notes_metadata") or []) if not n.get("deleted", False)]
+
+    references: list[dict[str, Any]] = []
+    if not target_hash:
+        return {
+            "job_id": target_job_id,
+            "source_audio_hash": None,
+            "references": [],
+        }
+
+    for ref_state in candidate_states:
+        ref_id = str(ref_state.get("job_id") or "")
+        if not ref_id or ref_id == target_job_id:
+            continue
+        if ref_state.get("source_audio_hash") != target_hash:
+            continue
+
+        ref_latest = ref_state.get("latest_result") or {}
+        ref_notes = ref_latest.get("notes_metadata") or []
+        ref_patches = ref_state.get("patches_by_id") or {}
+        ref_pending = sum(
+            1 for n in ref_notes if not n.get("deleted", False) and n.get("needs_review")
+        )
+        if only_finalized and ref_pending > 0:
+            continue
+        if ref_pending > 0 and not ref_patches:
+            continue
+
+        ref_by_id = {str(n.get("id")): n for n in ref_notes if n.get("id") is not None}
+        ref_by_coord: dict[tuple[int, int], dict[str, Any]] = {}
+        for n in ref_notes:
+            key = (int(round(float(n.get("onset_sec", 0.0)) * 50.0)), int(n.get("midi", 60)))
+            ref_by_coord.setdefault(key, n)
+
+        matched_decisions: list[dict[str, Any]] = []
+        for tn in target_notes:
+            if not tn.get("needs_review"):
+                continue
+            tn_id = str(tn.get("id"))
+            rn = ref_by_id.get(tn_id)
+            if rn is None:
+                t_key = (int(round(float(tn.get("onset_sec", 0.0)) * 50.0)), int(tn.get("midi", 60)))
+                rn = ref_by_coord.get(t_key)
+            if rn is None:
+                continue
+
+            rn_id = str(rn.get("id"))
+            r_patch = ref_patches.get(rn_id) or {}
+            if rn.get("deleted", False):
+                suggested = {"action": "delete"}
+            elif r_patch.get("midi_offset"):
+                suggested = {"action": "transpose", "midi_offset": int(r_patch["midi_offset"])}
+            elif rn.get("hand") != tn.get("hand") and rn.get("hand") in {"left", "right"}:
+                suggested = {"action": "set_hand", "hand": rn.get("hand")}
+            elif tn.get("is_grace") and not rn.get("needs_review"):
+                suggested = {"action": "keep_grace"}
+            elif not rn.get("needs_review"):
+                suggested = {"action": "accept"}
+            else:
+                continue
+
+            matched_decisions.append(
+                {
+                    "id": tn_id,
+                    "ref_note_id": rn_id,
+                    "suggested_decision": {"id": tn_id, **suggested},
+                    "ref_user_edited": bool(r_patch),
+                }
+            )
+
+        trust_level = "finalized" if ref_pending == 0 else "in_progress"
+        references.append(
+            {
+                "source_job_id": ref_id,
+                "source_revision": int(ref_state.get("revision") or ref_latest.get("revision") or 1),
+                "source_staged": bool(ref_state.get("staged", False)),
+                "source_pending_review_count": ref_pending,
+                "trust_level": trust_level,
+                "updated_at": ref_state.get("updated_at") or ref_latest.get("updated_at"),
+                "warning": "同源定稿仅供参考，历史人工修改质量可能参差，请结合证据与替代方案确认。",
+                "matched_count": len(matched_decisions),
+                "matched_decisions": matched_decisions,
+            }
+        )
+
+    references.sort(
+        key=lambda r: (
+            1 if r["trust_level"] == "finalized" else 0,
+            1 if r["source_staged"] else 0,
+            r["matched_count"],
+            float(r.get("updated_at") or 0.0),
+        ),
+        reverse=True,
+    )
+    return {
+        "job_id": target_job_id,
+        "source_audio_hash": target_hash,
+        "references": references,
+    }
+
+
 def extract_agent_reviews_context(
     state: dict[str, Any],
     context_measures: int = 1,
@@ -498,6 +877,7 @@ def extract_agent_reviews_context(
     notes_meta = latest.get("notes_metadata", [])
     raw_by_id = {str(n["id"]): n for n in state.get("raw_notes", [])}
     patches_by_id = state.get("patches_by_id", {}) or {}
+    verify_cache = state.get("audio_verification_cache") or {}
     duration_sec = float(state.get("duration_sec") or latest.get("duration_sec") or 0.0)
 
     active_notes = [m for m in notes_meta if not m.get("deleted", False)]
@@ -537,17 +917,30 @@ def extract_agent_reviews_context(
     )
     for m in target_pool:
         nid = str(m["id"])
+        raw = raw_by_id.get(nid, {})
         m_num = int(m.get("measure", 1))
         entry = _serialize_compact(m)
         t_on = float(entry["t_on"])
         t_off = float(entry["t_off"])
-        slice_start = round(max(0.0, t_on - 0.35), 3)
-        max_end = duration_sec if duration_sec > 0.1 else (t_off + 1.0)
-        slice_end = round(min(max_end, max(t_off + 0.35, t_on + 0.65)), 3)
+        slice_start = round(max(0.0, t_on - 0.15), 3)
+        max_end = duration_sec if duration_sec > 0.1 else (t_off + 0.5)
+        slice_end = round(min(max_end, max(t_off + 0.1, t_on + 0.25)), 3)
         entry["review_reason"] = m.get("review_reason")
         entry["review_detail"] = m.get("review_detail")
         entry["audio_slice_url"] = (
             f"/api/v1/jobs/{job_id}/audio/slice?start_sec={slice_start}&end_sec={slice_end}"
+        )
+        cached_spec = verify_cache.get(nid)
+        if cached_spec:
+            expected_sig = f"{round(t_on, 4)}:{int(entry['midi'])}"
+            if cached_spec.get("_sig") != expected_sig:
+                cached_spec = None
+        entry["suggestion"] = _build_review_suggestion(
+            m=m,
+            raw=raw,
+            active_notes=active_notes,
+            raw_by_id=raw_by_id,
+            cached_spectral=cached_spec,
         )
 
         neighbors = [
@@ -576,6 +969,7 @@ def extract_agent_reviews_context(
         "job_id": job_id,
         "revision": int(state.get("revision") or latest.get("revision") or 1),
         "updated_at": state.get("updated_at") or latest.get("updated_at"),
+        "source_audio_hash": state.get("source_audio_hash") or latest.get("source_audio_hash"),
         "title": latest.get("title") or state.get("title"),
         "audio_filename": latest.get("audio_filename") or state.get("audio_filename"),
         "detected_key": latest.get("detected_key"),

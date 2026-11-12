@@ -203,6 +203,20 @@ def clean_and_detect_grace(
             cand["review_detail"] = (
                 f"短时值倚音 ({dur * 1000:.0f}ms)，先于主音 {best_gap * 1000:.0f}ms"
             )
+            cand["review_evidence"] = {
+                "duration_ms": round(dur * 1000.0, 1),
+                "gap_to_main_ms": round(best_gap * 1000.0, 1),
+                "grace_velocity": int(cand["velocity"]),
+                "main_velocity": int(best_main["velocity"]),
+                "velocity_ratio": round(
+                    float(cand["velocity"]) / max(1.0, float(best_main["velocity"])), 3
+                ),
+                "grace_quant_dev_ql": round(float(cand["quant_dev_ql"]), 4),
+                "main_quant_dev_ql": round(float(best_main["quant_dev_ql"]), 4),
+                "pitch_interval_semitones": int(best_main["midi"]) - int(cand["midi"]),
+                "main_note_id": str(best_main["id"]),
+                "audio_sufficient": True,
+            }
 
     # 2. Same-voice residual overlap trimming for non-grace notes
     if enable_pedal_clean:

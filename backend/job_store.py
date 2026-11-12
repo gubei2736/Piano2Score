@@ -41,6 +41,9 @@ class JobStore:
         self._lock = threading.RLock()
         self._jobs: dict[str, JobRecord] = {}
         self._global_subscribers: list[asyncio.Queue] = []
+        self._global_history: list[dict[str, Any]] = []
+        self._global_seq: int = 0
+        self._idempotency_cache: dict[tuple[str, str], tuple[str, int, dict[str, Any]]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -100,11 +103,17 @@ class JobStore:
         return rec
 
     def publish_event(self, job_id: str, event_name: str, data: dict[str, Any]) -> None:
-        payload = {"event": event_name, "data": data}
         with self._lock:
-            rec = self._jobs.get(job_id)
+            rec = self.get_job(job_id)
             if rec is None:
                 return
+            next_seq = len(rec.progress_history) + 1
+            payload = {
+                "seq": next_seq,
+                "ts": round(time.time(), 3),
+                "event": event_name,
+                "data": data,
+            }
             rec.progress_history.append(payload)
             subs = list(rec.subscribers)
 
@@ -112,10 +121,28 @@ class JobStore:
             for q in subs:
                 self._loop.call_soon_threadsafe(q.put_nowait, payload)
 
+    def get_job_events(
+        self, job_id: str, since: int = 0, limit: int = 100
+    ) -> dict[str, Any]:
+        with self._lock:
+            rec = self.get_job(job_id)
+            if rec is None:
+                return {"job_id": job_id, "events": [], "next_since": 0, "latest_seq": 0}
+            history = list(rec.progress_history)
+        filtered = [item for item in history if int(item.get("seq", 0)) > since][:limit]
+        latest_seq = int(history[-1]["seq"]) if history else 0
+        next_since = int(filtered[-1]["seq"]) if filtered else latest_seq
+        return {
+            "job_id": job_id,
+            "events": filtered,
+            "next_since": max(since, next_since),
+            "latest_seq": latest_seq,
+        }
+
     def subscribe(self, job_id: str) -> tuple[asyncio.Queue, list[dict[str, Any]]]:
         q: asyncio.Queue = asyncio.Queue()
         with self._lock:
-            rec = self._jobs.get(job_id)
+            rec = self.get_job(job_id)
             history = list(rec.progress_history) if rec else []
             if rec is not None:
                 rec.subscribers.append(q)
@@ -128,12 +155,48 @@ class JobStore:
                 rec.subscribers.remove(q)
 
     def publish_global(self, event_name: str, data: dict[str, Any]) -> None:
-        payload = {"event": event_name, "data": data}
         with self._lock:
+            self._global_seq += 1
+            payload = {
+                "seq": self._global_seq,
+                "ts": round(time.time(), 3),
+                "event": event_name,
+                "data": data,
+            }
+            self._global_history.append(payload)
+            if len(self._global_history) > 1000:
+                self._global_history = self._global_history[-1000:]
             subs = list(self._global_subscribers)
         if self._loop is not None and not self._loop.is_closed():
             for q in subs:
                 self._loop.call_soon_threadsafe(q.put_nowait, payload)
+
+    def get_global_events(self, since: int = 0, limit: int = 100) -> dict[str, Any]:
+        with self._lock:
+            history = list(self._global_history)
+            latest_seq = self._global_seq
+        filtered = [item for item in history if int(item.get("seq", 0)) > since][:limit]
+        next_since = int(filtered[-1]["seq"]) if filtered else latest_seq
+        return {
+            "events": filtered,
+            "next_since": max(since, next_since),
+            "latest_seq": latest_seq,
+        }
+
+    def get_idempotent(
+        self, job_id: str, key: str
+    ) -> Optional[tuple[str, int, dict[str, Any]]]:
+        with self._lock:
+            return self._idempotency_cache.get((job_id, key))
+
+    def save_idempotent(
+        self, job_id: str, key: str, req_hash: str, status_code: int, body: dict[str, Any]
+    ) -> None:
+        with self._lock:
+            self._idempotency_cache[(job_id, key)] = (req_hash, status_code, body)
+            if len(self._idempotency_cache) > 256:
+                oldest = next(iter(self._idempotency_cache))
+                del self._idempotency_cache[oldest]
 
     def subscribe_global(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -238,6 +301,7 @@ class JobStore:
             "status": status,
             "title": latest.get("title") or (state or {}).get("title") or job_id,
             "audio_filename": latest.get("audio_filename") or (state or {}).get("audio_filename") or "",
+            "source_audio_hash": (state or {}).get("source_audio_hash") or latest.get("source_audio_hash"),
             "staged": bool((state or {}).get("staged", False)),
             "detected_key": latest.get("detected_key"),
             "detected_time_signature": latest.get("detected_time_signature"),
@@ -248,6 +312,26 @@ class JobStore:
             "revision": int((state or {}).get("revision") or latest.get("revision") or 1),
             "updated_at": round(updated_at, 3),
         }
+
+    def list_all_states(self) -> list[dict[str, Any]]:
+        """Load persisted/in-memory state dictionaries for all known jobs."""
+        states_by_id: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for jid, rec in self._jobs.items():
+                if rec.state is not None:
+                    states_by_id[jid] = rec.state
+        if self.jobs_root.is_dir():
+            for state_path in self.jobs_root.glob("*/events_state.json"):
+                try:
+                    jid = state_path.parent.name
+                    if jid in states_by_id:
+                        continue
+                    data = json.loads(state_path.read_text(encoding="utf-8"))
+                    key = str(data.get("job_id") or jid)
+                    states_by_id[key] = data
+                except Exception:
+                    continue
+        return list(states_by_id.values())
 
     def list_jobs(self) -> list[dict[str, Any]]:
         summaries: dict[str, dict[str, Any]] = {}
