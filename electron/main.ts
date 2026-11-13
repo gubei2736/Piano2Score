@@ -410,32 +410,58 @@ function registerIpcHandlers(): void {
   );
 }
 
-app.whenReady().then(async () => {
-  Menu.setApplicationMenu(null);
-  nativeTheme.themeSource = "light";
-  registerIpcHandlers();
-  createWindow();
-  startBackendSidecar().catch((err) => {
-    console.error("[electron] Failed to prewarm backend sidecar:", err);
-  });
+const gotTheLock = app.requestSingleInstanceLock();
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+if (!gotTheLock) {
+  // 单例限制：若已有实例在运行，则当前新实例直接退出，不触碰后端子进程与端点文件
+  app.quit();
+} else {
+  app.on("second-instance", (_event, _commandLine, _workingDirectory) => {
+    // 当尝试多次启动时，复用并唤醒已存在的窗口
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      try {
+        mainWindow.setAlwaysOnTop(true);
+        mainWindow.focus();
+        mainWindow.setAlwaysOnTop(false);
+      } catch {
+        mainWindow.focus();
+      }
     }
   });
-});
 
-app.on("before-quit", () => {
-  isQuitting = true;
-  removeAgentEndpointFile();
-  if (sidecarProc && sidecarProc.exitCode === null) {
-    sidecarProc.kill();
-  }
-});
+  app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
+    nativeTheme.themeSource = "light";
+    registerIpcHandlers();
+    createWindow();
+    startBackendSidecar().catch((err) => {
+      console.error("[electron] Failed to prewarm backend sidecar:", err);
+    });
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
-  }
-});
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on("before-quit", () => {
+    isQuitting = true;
+    removeAgentEndpointFile();
+    if (sidecarProc && sidecarProc.exitCode === null) {
+      sidecarProc.kill();
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
+}
