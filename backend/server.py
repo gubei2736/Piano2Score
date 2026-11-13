@@ -58,6 +58,17 @@ class NotePatchPayload(BaseModel):
     accept_review: Optional[bool] = None
 
 
+class AddedNotePayload(BaseModel):
+    id: Optional[str] = None
+    pitch: Optional[str] = None
+    midi: int = Field(ge=21, le=108)
+    onset_sec: float = Field(ge=0.0)
+    duration_sec: Optional[float] = Field(default=None, ge=0.01)
+    duration_ql: Optional[float] = Field(default=None, ge=0.05)
+    hand: Optional[Literal["left", "right"]] = "right"
+    velocity: Optional[int] = Field(default=80, ge=1, le=127)
+
+
 class RequantizePayload(BaseModel):
     override_key: Optional[str] = None
     override_time_signature: Optional[str] = None
@@ -65,6 +76,7 @@ class RequantizePayload(BaseModel):
     override_bpm: Optional[float] = Field(default=None, ge=24.0, le=300.0)
     reset_bpm: bool = False
     note_patches: list[NotePatchPayload] = Field(default_factory=list)
+    added_notes: list[AddedNotePayload] = Field(default_factory=list)
 
 
 class AcceptDecision(BaseModel):
@@ -825,6 +837,7 @@ def create_app(
             override_bpm=payload.override_bpm,
             reset_bpm=payload.reset_bpm,
             note_patches=[p.model_dump() for p in payload.note_patches],
+            added_notes=[an.model_dump() for an in payload.added_notes],
         )
         if state.get("staged"):
             next_state["staged"] = True

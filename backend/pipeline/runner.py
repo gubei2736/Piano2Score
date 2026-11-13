@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -219,6 +220,7 @@ def requantize_from_state(
     override_bpm: Optional[float] = None,
     reset_bpm: bool = False,
     note_patches: Optional[list[dict[str, Any]]] = None,
+    added_notes: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fast disk-backed requantization without re-running acoustic neural networks."""
     next_state = copy.deepcopy(state)
@@ -244,6 +246,24 @@ def requantize_from_state(
             if v is not None:
                 existing[k] = v
         patches_by_id[nid] = existing
+
+    # Merge user added notes
+    user_added_notes: list[dict[str, Any]] = list(next_state.get("user_added_notes") or [])
+    if added_notes:
+        existing_added_ids = {str(n.get("id")) for n in user_added_notes if n.get("id")}
+        for an in added_notes:
+            an_id = str(an.get("id") or f"user_note_{uuid.uuid4().hex[:8]}")
+            an_entry = dict(an)
+            an_entry["id"] = an_id
+            if an_id in existing_added_ids:
+                for idx, item in enumerate(user_added_notes):
+                    if str(item.get("id")) == an_id:
+                        user_added_notes[idx] = an_entry
+                        break
+            else:
+                user_added_notes.append(an_entry)
+                existing_added_ids.add(an_id)
+    next_state["user_added_notes"] = user_added_notes
 
     time_map, detected_bpm = build_time_map(
         beats=next_state["beats"],
@@ -276,13 +296,46 @@ def requantize_from_state(
 
     sec_to_ql, _, local_beat_period = build_time_map_functions(time_map)
 
+    # Combine raw notes from acoustic model with user manually added notes
+    combined_raw_notes = list(next_state["raw_notes"])
+    for un in user_added_notes:
+        onset_sec = float(un["onset_sec"])
+        dur_sec = un.get("duration_sec")
+        if dur_sec is None and un.get("duration_ql"):
+            dur_sec = float(un["duration_ql"]) * (60.0 / max(20.0, average_bpm))
+        if dur_sec is None or dur_sec <= 0:
+            dur_sec = 0.3
+        dur_sec = max(0.04, float(dur_sec))
+        t_off = float(un.get("t_off") or (onset_sec + dur_sec))
+        un_id = str(un["id"])
+
+        combined_raw_notes.append({
+            "id": un_id,
+            "t_on": onset_sec,
+            "t_off": t_off,
+            "pitch": un.get("pitch") or f"M{un['midi']}",
+            "midi": int(un["midi"]),
+            "velocity": int(un.get("velocity", 80)),
+            "p_conf": 1.0,
+            "needs_review": False,
+            "is_user_added": True,
+            "user_edited": True,
+            "hand": un.get("hand") or "right",
+        })
+        if un.get("hand"):
+            if un_id not in patches_by_id:
+                patches_by_id[un_id] = {"id": un_id, "hand": un["hand"]}
+            else:
+                patches_by_id[un_id].setdefault("hand", un["hand"])
+
+    preserved_keys = set(patches_by_id.keys()).union({str(un["id"]) for un in user_added_notes})
     cleaned_notes = clean_and_detect_grace(
-        raw_notes=next_state["raw_notes"],
+        raw_notes=combined_raw_notes,
         sec_to_ql_fn=sec_to_ql,
         local_beat_period_fn=local_beat_period,
         quantize_grid=quantize_grid,
         enable_pedal_clean=enable_pedal_clean,
-        preserved_ids=set(patches_by_id.keys()),
+        preserved_ids=preserved_keys,
     )
     split_notes = split_hands(cleaned_notes)
     patched_notes = _apply_patches_to_notes(split_notes, patches_by_id)

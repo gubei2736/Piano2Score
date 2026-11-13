@@ -1,7 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Eye, EyeOff, Trash2 } from "lucide-react";
-import type { NoteMetadata, NotePatch, PedalInterval, TimeMapPoint } from "../types/api";
+import {
+  Check,
+  Edit3,
+  Eye,
+  EyeOff,
+  RotateCcw,
+  Save,
+  Trash2,
+  Usb,
+} from "lucide-react";
+import type {
+  AddedNotePayload,
+  HandType,
+  NoteMetadata,
+  NotePatch,
+  PedalInterval,
+  TimeMapPoint,
+} from "../types/api";
 import { qlToSec, secToQl } from "../utils/timeMap";
+import { useWebMidi } from "../utils/useWebMidi";
 
 interface MidiWaterfallCanvasProps {
   title: string;
@@ -22,6 +39,7 @@ interface MidiWaterfallCanvasProps {
   currentSec: number;
   toastMessage: string | null;
   isDark: boolean;
+  onSaveAddedNotes?: (addedNotes: AddedNotePayload[]) => Promise<void> | void;
 }
 
 interface RenderNoteBlock {
@@ -120,13 +138,23 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
   currentSec,
   toastMessage,
   isDark,
+  onSaveAddedNotes,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pressedAuditionRef = useRef<Map<number, number>>(new Map());
+  const recordingActiveKeysRef = useRef<Map<number, { onsetSec: number; velocity: number }>>(
+    new Map()
+  );
   const visibleBlocksRef = useRef<
     Array<{ note: NoteMetadata; x: number; y: number; w: number; h: number }>
   >([]);
+
+  // Editing state
+  const [isEditMode, setIsEditMode] = useState<boolean>(false);
+  const [editHand, setEditHand] = useState<HandType>("right");
+  const [draftNotes, setDraftNotes] = useState<NoteMetadata[]>([]);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 800,
@@ -139,8 +167,78 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
 
   const tempoUnitSymbol = COMPOUND_METERS.has(detectedTimeSignature) ? "♩." : "♩";
 
+  // Helper to insert a note (only accessible in edit mode)
+  const insertNoteAt = useCallback(
+    (midi: number, onsetSec: number, durationSec = 0.35, _velocity = 85) => {
+      const startSec = Math.max(0, onsetSec);
+      const dur = Math.max(0.08, durationSec);
+      const onsetQl = secToQl(startSec, timeMap);
+      const endQl = secToQl(startSec + dur, timeMap);
+      const durationQl = Math.max(0.125, endQl - onsetQl);
+
+      const pt =
+        timeMap
+          .slice()
+          .reverse()
+          .find((p) => p.sec <= startSec) ||
+        timeMap[0] || { measure: 1, beat: 1, sec: 0, ql: 0 };
+      const beatInM = pt.beat + Math.max(0, (startSec - pt.sec) / 0.5);
+
+      const newNote: NoteMetadata = {
+        id: `user_note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        pitch: formatMidiLabel(midi),
+        midi,
+        measure: pt.measure,
+        beat: Math.round(beatInM * 100) / 100,
+        onset_sec: Math.round(startSec * 1000) / 1000,
+        duration_ql: Math.round(durationQl * 100) / 100,
+        hand: editHand,
+        confidence: 1.0,
+        needs_review: false,
+        is_user_added: true,
+        deleted: false,
+      };
+
+      setDraftNotes((prev) => [...prev, newNote]);
+    },
+    [timeMap, editHand]
+  );
+
+  // Web MIDI API integration
+  const { activeDevice } = useWebMidi({
+    onNoteOn: ({ midi, velocity }) => {
+      // 试听与琴键发光（任何模式下均响应）
+      onAuditionMidi(midi);
+      pressedAuditionRef.current.set(midi, performance.now() + 350);
+      setAuditionVersion((v) => v + 1);
+
+      // 规则 1：只有进入编辑模式才能用 MIDI 键盘插入音符！
+      if (!isEditMode) return;
+
+      const nowSec = isPlaying ? getLivePlaybackSec() : currentSec;
+      if (isPlaying) {
+        recordingActiveKeysRef.current.set(midi, { onsetSec: nowSec, velocity });
+      } else {
+        insertNoteAt(midi, nowSec, 0.35, velocity);
+      }
+    },
+    onNoteOff: ({ midi }) => {
+      // 规则 1：只有进入编辑模式才处理录入结束
+      if (!isEditMode) return;
+      if (isPlaying && recordingActiveKeysRef.current.has(midi)) {
+        const rec = recordingActiveKeysRef.current.get(midi)!;
+        recordingActiveKeysRef.current.delete(midi);
+        const endSec = getLivePlaybackSec();
+        const durationSec = Math.max(0.08, endSec - rec.onsetSec);
+        insertNoteAt(midi, rec.onsetSec, durationSec, rec.velocity);
+      }
+    },
+  });
+
+  // Combine original notes with in-memory draft notes
   const renderNotes = useMemo<RenderNoteBlock[]>(() => {
-    const active = notesMetadata.filter((n) => !n.deleted);
+    const combined = [...notesMetadata, ...draftNotes];
+    const active = combined.filter((n) => !n.deleted);
     return active
       .map((n) => {
         const onsetQl = secToQl(n.onset_sec, timeMap);
@@ -150,7 +248,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         return { note: n, onsetSec: n.onset_sec, endSec };
       })
       .sort((a, b) => a.onsetSec - b.onsetSec || a.note.midi - b.note.midi);
-  }, [notesMetadata, timeMap]);
+  }, [notesMetadata, draftNotes, timeMap]);
 
   const measureMarkers = useMemo(() => {
     const markers = timeMap
@@ -208,6 +306,12 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       // 1. Background stage + lane grid
       ctx.fillStyle = isDark ? "#121210" : "#181917";
       ctx.fillRect(0, 0, width, fallHeight);
+
+      // Subtle edit mode backdrop tint
+      if (isEditMode) {
+        ctx.fillStyle = "rgba(139, 92, 246, 0.025)";
+        ctx.fillRect(0, 0, width, fallHeight);
+      }
 
       const keys = buildPianoKeysLayout(width);
       const keyByMidi = new Map<number, PianoKeyGeometry>();
@@ -268,7 +372,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       const nowPerf = performance.now();
       pressedAuditionRef.current.forEach((untilMs, midi) => {
         if (untilMs > nowPerf) {
-          activeKeyColors.set(midi, "#34A87E");
+          activeKeyColors.set(midi, isEditMode ? "#8B5CF6" : "#34A87E");
         } else {
           pressedAuditionRef.current.delete(midi);
         }
@@ -300,10 +404,16 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
 
         const isSounding = nowSec >= block.onsetSec && nowSec <= block.endSec;
         const isSelected = selectedNote?.id === block.note.id;
+        const isUserAdded = Boolean(block.note.is_user_added);
 
+        // 规则 2：插入的音符用不同的颜色显示（专属霓虹电光紫）
         let baseColor = "#34A87E";
         let glowColor = "#6EE7B7";
-        if (block.note.needs_review) {
+
+        if (isUserAdded) {
+          baseColor = "#8B5CF6"; // 亮紫
+          glowColor = "#C084FC"; // 浅紫荧光
+        } else if (block.note.needs_review) {
           baseColor = "#C87D20";
           glowColor = "#FBBF24";
         } else if (block.note.hand === "left") {
@@ -312,25 +422,30 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         }
 
         if (isSounding) {
-          activeKeyColors.set(block.note.midi, baseColor);
+          activeKeyColors.set(block.note.midi, isUserAdded ? "#8B5CF6" : baseColor);
         }
 
         ctx.save();
         if (isSounding) {
           ctx.shadowColor = glowColor;
-          ctx.shadowBlur = 12;
+          ctx.shadowBlur = 14;
+        } else if (isUserAdded) {
+          ctx.shadowColor = "rgba(139, 92, 246, 0.45)";
+          ctx.shadowBlur = 8;
         }
         drawRoundedRect(ctx, bx, topY, bw, h, 4);
         ctx.fillStyle = isSounding ? glowColor : baseColor;
         ctx.fill();
 
-        // Crisp subtle top cap & border
+        // 描边与高亮层
         ctx.strokeStyle = isSelected
           ? "#F43F5E"
-          : isSounding
-            ? "#FFFFFF"
-            : "rgba(255,255,255,0.28)";
-        ctx.lineWidth = isSelected ? 2.5 : 1;
+          : isUserAdded
+            ? "#DDD6FE"
+            : isSounding
+              ? "#FFFFFF"
+              : "rgba(255,255,255,0.28)";
+        ctx.lineWidth = isSelected ? 2.5 : isUserAdded ? 1.8 : 1;
         ctx.stroke();
 
         if (showNoteLabels && h >= 15 && bw >= 12) {
@@ -338,7 +453,8 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
           ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
-          ctx.fillText(block.note.pitch, bx + bw / 2, topY + h - 3);
+          const labelText = isUserAdded ? `${block.note.pitch}*` : block.note.pitch;
+          ctx.fillText(labelText, bx + bw / 2, topY + h - 3);
         }
         ctx.restore();
 
@@ -347,10 +463,14 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       visibleBlocksRef.current = nextHitBoxes;
 
       // Hitline neon bar above keyboard
-      ctx.fillStyle = pedalActive ? "rgba(52, 168, 126, 0.9)" : "rgba(255, 255, 255, 0.25)";
+      ctx.fillStyle = isEditMode
+        ? "rgba(139, 92, 246, 0.9)"
+        : pedalActive
+          ? "rgba(52, 168, 126, 0.9)"
+          : "rgba(255, 255, 255, 0.25)";
       ctx.fillRect(0, fallHeight - 2, width, 2);
 
-      // 5. Bottom 88-Key Interactive Grand Piano Keyboard (White keys first, Black keys on top)
+      // 5. Bottom 88-Key Interactive Grand Piano Keyboard
       for (const k of keys) {
         if (k.isBlack) continue;
         const activeCol = activeKeyColors.get(k.midi);
@@ -400,6 +520,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       canvasSize,
       lookaheadSec,
       isDark,
+      isEditMode,
       measureMarkers,
       pedalIntervals,
       renderNotes,
@@ -424,6 +545,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     };
   }, [isPlaying, currentSec, getLivePlaybackSec, drawFrame, auditionVersion]);
 
+  // Handle canvas click with Mode Guard
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -472,6 +594,28 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       }
     }
 
+    // 3. Clicked on empty waterfall grid area:
+    if (isEditMode) {
+      // 规则 1：进入编辑模式后，鼠标点击网格空白处插入音符！
+      const keys = buildPianoKeysLayout(width);
+      const blackKey = keys.find((k) => k.isBlack && cx >= k.x && cx <= k.x + k.w);
+      const hitKey = blackKey || keys.find((k) => !k.isBlack && cx >= k.x && cx <= k.x + k.w);
+      if (hitKey) {
+        const pxPerSec = fallHeight / lookaheadSec;
+        const nowSec = isPlaying ? getLivePlaybackSec() : currentSec;
+        const targetSec = Math.max(0, nowSec + (fallHeight - cy) / pxPerSec);
+        insertNoteAt(hitKey.midi, targetSec, 0.35, 85);
+        onAuditionMidi(hitKey.midi);
+        pressedAuditionRef.current.set(hitKey.midi, performance.now() + 260);
+        setAuditionVersion((v) => v + 1);
+      }
+    } else {
+      // 非编辑模式：点击仅做时间定位 Seek
+      const pxPerSec = fallHeight / lookaheadSec;
+      const targetSec = Math.max(0, currentSec + (fallHeight - cy) / pxPerSec);
+      onSeekSec(targetSec);
+    }
+
     onSelectNote(null);
     setPopoverCoords(null);
   };
@@ -483,6 +627,40 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     onSeekSec(nextSec);
   };
 
+  const handleUndoDraft = () => {
+    setDraftNotes((prev) => prev.slice(0, -1));
+  };
+
+  const handleClearDrafts = () => {
+    setDraftNotes([]);
+    onSelectNote(null);
+    setPopoverCoords(null);
+  };
+
+  const handleSaveToScore = async () => {
+    if (draftNotes.length === 0 || !onSaveAddedNotes) return;
+    try {
+      setIsSaving(true);
+      const payloads: AddedNotePayload[] = draftNotes
+        .filter((n) => !n.deleted)
+        .map((n) => ({
+          id: n.id,
+          pitch: n.pitch,
+          midi: n.midi,
+          onset_sec: n.onset_sec,
+          duration_ql: n.duration_ql,
+          hand: n.hand,
+          velocity: 85,
+        }));
+      await onSaveAddedNotes(payloads);
+      setDraftNotes([]);
+      onSelectNote(null);
+      setPopoverCoords(null);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   return (
     <main
       data-testid="midi-waterfall-view"
@@ -490,7 +668,9 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         onSelectNote(null);
         setPopoverCoords(null);
       }}
-      className="no-print flex-1 flex flex-col min-h-0 relative overflow-hidden select-none"
+      className={`no-print flex-1 flex flex-col min-h-0 relative overflow-hidden select-none transition-colors duration-200 ${
+        isEditMode ? "ring-1 ring-inset ring-purple-500/30" : ""
+      }`}
       style={{ backgroundColor: isDark ? "#121210" : "#181917" }}
     >
       {/* Top Overlay Strip */}
@@ -524,7 +704,28 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
               <span className="w-2.5 h-2.5 rounded-sm bg-[#C87D20]" />
               待确认
             </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-sm bg-[#8B5CF6] shadow-sm shadow-purple-500/50" />
+              自添音符
+            </span>
           </div>
+
+          {/* Edit Mode Toggle */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsEditMode((v) => !v);
+            }}
+            className={`h-7 px-2.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 transition ${
+              isEditMode
+                ? "bg-purple-600 text-white shadow-md shadow-purple-500/30 border border-purple-400/50"
+                : "border border-white/15 bg-white/5 hover:bg-white/10 text-white/90"
+            }`}
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+            {isEditMode ? "正在编辑" : "编辑模式"}
+          </button>
 
           <button
             type="button"
@@ -564,6 +765,89 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         </div>
       </div>
 
+      {/* Edit Mode Sub-Bar (Active only in edit mode) */}
+      {isEditMode && (
+        <div className="px-4 py-2 flex items-center justify-between gap-3 border-b border-purple-500/20 bg-purple-950/30 text-purple-200 z-10 shrink-0 text-xs">
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1.5 font-medium text-purple-300">
+              <Usb className="w-3.5 h-3.5" />
+              {activeDevice ? (
+                <span className="text-emerald-400 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  MIDI键盘: {activeDevice}
+                </span>
+              ) : (
+                <span className="text-purple-300/60">外部MIDI键盘: 未检测到设备</span>
+              )}
+            </span>
+            <span className="text-purple-400/40">|</span>
+            <span className="text-purple-300/80">
+              录入手部:
+              <button
+                type="button"
+                onClick={() => setEditHand("right")}
+                className={`ml-1.5 px-2 py-0.5 rounded ${
+                  editHand === "right"
+                    ? "bg-purple-600 text-white font-semibold"
+                    : "bg-white/5 hover:bg-white/10"
+                }`}
+              >
+                右手
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditHand("left")}
+                className={`ml-1 px-2 py-0.5 rounded ${
+                  editHand === "left"
+                    ? "bg-purple-600 text-white font-semibold"
+                    : "bg-white/5 hover:bg-white/10"
+                }`}
+              >
+                左手
+              </button>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-purple-300/70 text-[11px]">
+              提示：弹奏MIDI键盘或在网格空白处点击即可插入音符
+            </span>
+            {draftNotes.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleUndoDraft}
+                  className="px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-white inline-flex items-center gap-1 transition"
+                  title="撤销最近添加的一个音符"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  撤销
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearDrafts}
+                  className="px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/30 text-red-300 inline-flex items-center gap-1 transition"
+                  title="清空当前所有未保存的新增音符"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  清空草稿 ({draftNotes.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveToScore}
+                  disabled={isSaving}
+                  className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium inline-flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+                  title="将新增音符提交并同步重新排版五线谱"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {isSaving ? "同步中..." : `保存到五线谱 (${draftNotes.length})`}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Waterfall + 88-Key Stage */}
       <div ref={hostRef} className="flex-1 relative min-h-0">
         <canvas
@@ -585,18 +869,30 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
             style={{ left: `${popoverCoords.x}px`, top: `${popoverCoords.y}px` }}
             className="absolute z-30 -translate-x-1/2 -translate-y-full rounded-xl px-2.5 py-1.5 bg-[#1C1B18] border border-white/15 text-[#FAF8F5] shadow-2xl flex items-center gap-2 text-xs whitespace-nowrap"
           >
-            <span className="mono-num text-[11px] font-semibold text-emerald-300">
+            <span
+              className={`mono-num text-[11px] font-semibold ${
+                selectedNote.is_user_added ? "text-purple-300" : "text-emerald-300"
+              }`}
+            >
               {selectedNote.pitch || formatMidiLabel(selectedNote.midi)}
+              {selectedNote.is_user_added && " (自添)"}
             </span>
             <span className="h-3.5 w-px bg-white/20" />
             <button
               type="button"
               onClick={() => {
                 const nextHand = selectedNote.hand === "right" ? "left" : "right";
-                onApplyPatch(
-                  { id: selectedNote.id, hand: nextHand },
-                  `已将音符移至${nextHand === "left" ? "左手" : "右手"}声部`
-                );
+                if (selectedNote.is_user_added) {
+                  setDraftNotes((prev) =>
+                    prev.map((n) => (n.id === selectedNote.id ? { ...n, hand: nextHand } : n))
+                  );
+                  onSelectNote({ ...selectedNote, hand: nextHand });
+                } else {
+                  onApplyPatch(
+                    { id: selectedNote.id, hand: nextHand },
+                    `已将音符移至${nextHand === "left" ? "左手" : "右手"}声部`
+                  );
+                }
               }}
               className="px-2 py-1 rounded hover:bg-white/15 transition"
             >
@@ -604,24 +900,46 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
             </button>
             <button
               type="button"
-              onClick={() =>
-                onApplyPatch(
-                  { id: selectedNote.id, midi_offset: 1 },
-                  `音高已升半音 (${selectedNote.pitch} -> +1)`
-                )
-              }
+              onClick={() => {
+                if (selectedNote.is_user_added) {
+                  const nextMidi = Math.min(108, selectedNote.midi + 1);
+                  const nextPitch = formatMidiLabel(nextMidi);
+                  setDraftNotes((prev) =>
+                    prev.map((n) =>
+                      n.id === selectedNote.id ? { ...n, midi: nextMidi, pitch: nextPitch } : n
+                    )
+                  );
+                  onSelectNote({ ...selectedNote, midi: nextMidi, pitch: nextPitch });
+                } else {
+                  onApplyPatch(
+                    { id: selectedNote.id, midi_offset: 1 },
+                    `音高已升半音 (${selectedNote.pitch} -> +1)`
+                  );
+                }
+              }}
               className="px-2 py-1 rounded hover:bg-white/15 mono-num transition"
             >
               ♯ 升半音
             </button>
             <button
               type="button"
-              onClick={() =>
-                onApplyPatch(
-                  { id: selectedNote.id, midi_offset: -1 },
-                  `音高已降半音 (${selectedNote.pitch} -> -1)`
-                )
-              }
+              onClick={() => {
+                if (selectedNote.is_user_added) {
+                  const nextMidi = Math.max(21, selectedNote.midi - 1);
+                  const nextPitch = formatMidiLabel(nextMidi);
+                  setDraftNotes((prev) =>
+                    prev.map((n) =>
+                      n.id === selectedNote.id ? { ...n, midi: nextMidi, pitch: nextPitch } : n
+                    )
+                  );
+                  onSelectNote({ ...selectedNote, midi: nextMidi, pitch: nextPitch });
+                } else {
+                  onApplyPatch(
+                    { id: selectedNote.id, midi_offset: -1 },
+                    `音高已降半音 (${selectedNote.pitch} -> -1)`
+                  );
+                }
+              }}
               className="px-2 py-1 rounded hover:bg-white/15 mono-num transition"
             >
               ♭ 降半音
@@ -649,10 +967,14 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
             <button
               type="button"
               onClick={() => {
-                onApplyPatch(
-                  { id: selectedNote.id, deleted: true },
-                  `已删除音符 ${selectedNote.pitch}`
-                );
+                if (selectedNote.is_user_added) {
+                  setDraftNotes((prev) => prev.filter((n) => n.id !== selectedNote.id));
+                } else {
+                  onApplyPatch(
+                    { id: selectedNote.id, deleted: true },
+                    `已删除音符 ${selectedNote.pitch}`
+                  );
+                }
                 onSelectNote(null);
                 setPopoverCoords(null);
               }}

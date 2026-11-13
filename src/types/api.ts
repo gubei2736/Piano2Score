@@ -43,6 +43,7 @@ export interface NoteMetadata {
   review_reason?: ReviewReason | null;
   review_detail?: string | null;
   deleted?: boolean;
+  is_user_added?: boolean;
 }
 
 export interface JobCreateRequest {
@@ -95,6 +96,17 @@ export interface NotePatch {
   accept_review?: boolean;
 }
 
+export interface AddedNotePayload {
+  id?: string;
+  pitch?: string;
+  midi: number;
+  onset_sec: number;
+  duration_ql?: number;
+  duration_sec?: number;
+  hand?: HandType;
+  velocity?: number;
+}
+
 export interface RequantizeRequest {
   override_key?: string;
   override_time_signature?: string;
@@ -102,6 +114,7 @@ export interface RequantizeRequest {
   override_bpm?: number;
   reset_bpm?: boolean;
   note_patches?: NotePatch[];
+  added_notes?: AddedNotePayload[];
 }
 
 export interface RequantizeResponse {

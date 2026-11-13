@@ -193,7 +193,7 @@ def _prune_key_aware_chromatic_bleed(
 
     for i in range(n_count):
         c = active_notes[i]
-        if c.get("user_edited") or c.get("keep_grace") or c.get("velocity") is None:
+        if c.get("user_edited") or c.get("keep_grace") or c.get("is_user_added") or c.get("velocity") is None:
             continue
         c_midi = int(c["midi"])
         if (c_midi % 12) in diatonic_map:
@@ -757,6 +757,7 @@ def build_musicxml_and_metadata(
                 "review_reason": item.get("review_reason"),
                 "review_detail": item.get("review_detail"),
                 "review_evidence": item.get("review_evidence"),
+                "is_user_added": bool(item.get("is_user_added", False)),
                 "deleted": False,
             }
         )

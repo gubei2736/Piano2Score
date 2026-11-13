@@ -1243,6 +1243,24 @@ export function App(): React.ReactElement {
           needs_review: false,
         };
       });
+      if (req.added_notes && req.added_notes.length > 0) {
+        for (const an of req.added_notes) {
+          updatedNotes.push({
+            id: an.id || `demo_user_${Date.now()}`,
+            pitch: an.pitch || "C4",
+            midi: an.midi,
+            measure: 1,
+            beat: 1,
+            onset_sec: an.onset_sec,
+            duration_ql: an.duration_ql || 1.0,
+            hand: an.hand || "right",
+            confidence: 1.0,
+            needs_review: false,
+            is_user_added: true,
+            deleted: false,
+          });
+        }
+      }
       const baseBpm = activeResult.base_bpm ?? activeResult.average_bpm;
       const nextBpm = req.reset_bpm
         ? baseBpm
@@ -1300,6 +1318,7 @@ export function App(): React.ReactElement {
         ...(typeof req.override_bpm === "number" ? { override_bpm: req.override_bpm } : {}),
         ...(req.reset_bpm ? { reset_bpm: true } : {}),
         note_patches: Object.values(nextPatches),
+        ...(req.added_notes ? { added_notes: req.added_notes } : {}),
       };
 
       const resp = await fetch(
@@ -1783,6 +1802,9 @@ export function App(): React.ReactElement {
                     currentSec={currentSec}
                     toastMessage={toastMessage}
                     isDark={isDark}
+                    onSaveAddedNotes={(added) =>
+                      applyRequantize({ added_notes: added }, "已保存新增音符并更新五线谱")
+                    }
                   />
                 </div>
               )}
