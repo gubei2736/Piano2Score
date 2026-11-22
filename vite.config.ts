@@ -12,5 +12,25 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/opensheetmusicdisplay")) {
+            return "vendor-osmd";
+          }
+          if (id.includes("node_modules/tone") || id.includes("node_modules/@tonejs")) {
+            return "vendor-tone";
+          }
+          if (id.includes("node_modules/wavesurfer.js")) {
+            return "vendor-wavesurfer";
+          }
+          if (id.includes("node_modules/react") || id.includes("node_modules/lucide-react")) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

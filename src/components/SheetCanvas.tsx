@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Minus, Plus, Sun, Trash2 } from "lucide-react";
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
-import type { NoteMetadata, NotePatch, TimeMapPoint } from "../types/api";
+import type { AddedNotePayload, NoteMetadata, NotePatch, TimeMapPoint } from "../types/api";
 import {
   buildMeasurePitchQueues,
   matchAndColorGraphicalNote,
@@ -23,6 +23,7 @@ interface SheetCanvasProps {
   selectedNote: NoteMetadata | null;
   onSelectNote: (note: NoteMetadata | null) => void;
   onApplyPatch: (patch: NotePatch, toastMsg?: string) => void;
+  onInsertNote?: (note: AddedNotePayload, toastMsg?: string) => void;
   toastMessage: string | null;
   isDark: boolean;
   forceLightPaper: boolean;
@@ -57,6 +58,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   selectedNote,
   onSelectNote,
   onApplyPatch,
+  onInsertNote,
   toastMessage,
   isDark,
   forceLightPaper,
@@ -800,6 +802,80 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 >
                   ♭ 降半音
                 </button>
+                <span className="w-px h-4 bg-white/20" />
+                <select
+                  aria-label="修改音符时值"
+                  value={String(
+                    [0.25, 0.5, 1, 1.5, 2, 4].reduce((prev, curr) =>
+                      Math.abs(curr - (selectedNote.duration_ql || 1)) <
+                      Math.abs(prev - (selectedNote.duration_ql || 1))
+                        ? curr
+                        : prev
+                    )
+                  )}
+                  onChange={(e) => {
+                    const nextDur = Number(e.target.value);
+                    onApplyPatch(
+                      { id: selectedNote.id, duration_ql: nextDur },
+                      `已调整 ${selectedNote.pitch} 时值为 ${nextDur} 拍`
+                    );
+                  }}
+                  className="bg-white/10 text-[#FAF8F5] rounded px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                >
+                  <option value="0.25" className="text-black">1/16 音符</option>
+                  <option value="0.5" className="text-black">1/8 音符</option>
+                  <option value="1" className="text-black">1/4 音符</option>
+                  <option value="1.5" className="text-black">附点 1/4</option>
+                  <option value="2" className="text-black">1/2 音符</option>
+                  <option value="4" className="text-black">全音符</option>
+                </select>
+                <button
+                  type="button"
+                  title="向前微调 1/16 拍 (-0.25 ql)"
+                  onClick={() =>
+                    onApplyPatch(
+                      { id: selectedNote.id, onset_offset_ql: -0.25 },
+                      `已将 ${selectedNote.pitch} 前移 1/16 拍`
+                    )
+                  }
+                  className="px-1.5 py-1 rounded hover:bg-white/10 transition"
+                >
+                  ← 移拍
+                </button>
+                <button
+                  type="button"
+                  title="向后微调 1/16 拍 (+0.25 ql)"
+                  onClick={() =>
+                    onApplyPatch(
+                      { id: selectedNote.id, onset_offset_ql: 0.25 },
+                      `已将 ${selectedNote.pitch} 后移 1/16 拍`
+                    )
+                  }
+                  className="px-1.5 py-1 rounded hover:bg-white/10 transition"
+                >
+                  移拍 →
+                </button>
+                {onInsertNote && (
+                  <button
+                    type="button"
+                    title="在当前音符同拍位补加一个和弦/漏检音符（默认高三度，可用升降半音调整）"
+                    onClick={() =>
+                      onInsertNote(
+                        {
+                          midi: Math.min(108, selectedNote.midi + 4),
+                          onset_sec: selectedNote.onset_sec,
+                          duration_ql: selectedNote.duration_ql || 1.0,
+                          hand: selectedNote.hand,
+                          velocity: 80,
+                        },
+                        `已在第 ${selectedNote.measure} 小节同拍位补加音符`
+                      )
+                    }
+                    className="px-2 py-1 rounded text-emerald-300 hover:bg-emerald-500/20 transition"
+                  >
+                    + 补音
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

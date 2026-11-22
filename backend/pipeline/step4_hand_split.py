@@ -57,17 +57,31 @@ def voice_leading_cost(
 
     pl = _mean_or_none(prev_left)
     cl = _mean_or_none(curr_left)
+    pr = _mean_or_none(prev_right)
+    cr = _mean_or_none(curr_right)
+
+    right_anchored_chord = len(prev_right) >= 2 and prev_right == curr_right
+    left_anchored_chord = len(prev_left) >= 2 and prev_left == curr_left
+
     if pl is not None and cl is not None:
         jump = abs(cl - pl)
+        if right_anchored_chord and len(curr_left) == 1:
+            jump = min(jump, 14.0)
         if jump > 7.0:
             cost += (jump - 7.0) * 0.45 * decay
 
-    pr = _mean_or_none(prev_right)
-    cr = _mean_or_none(curr_right)
     if pr is not None and cr is not None:
         jump = abs(cr - pr)
+        if left_anchored_chord and len(curr_right) == 1:
+            jump = min(jump, 14.0)
         if jump > 7.0:
             cost += (jump - 7.0) * 0.45 * decay
+
+    # Penalize swapping a continuing multi-note chord ostinato from one hand to the other
+    if len(prev_right) >= 2 and prev_right == curr_left and prev_left != curr_right:
+        cost += 14.0 * decay
+    if len(prev_left) >= 2 and prev_left == curr_right and prev_right != curr_left:
+        cost += 14.0 * decay
 
     return cost
 
@@ -77,6 +91,8 @@ class HandSplitConfig:
     cluster_gap_sec: float = 0.030
     w_vl: float = 1.0
     w_bias: float = 1.0
+    crossing_penalty: float = 3.6
+    enable_hand_crossing: bool = True
     margin_review_threshold: float = 0.15
     confidence_review_threshold: float = 0.75
 
@@ -125,16 +141,20 @@ def split_hands(
         return grace_notes
 
     num_clusters = len(clusters)
-    # Candidate splits for each cluster: split index s in [0, len(cluster)]
-    # notes[:s] -> left, notes[s:] -> right
+    # Candidate splits for each cluster:
+    # - Standard uncrossed splits s in [0, len(cluster)]: notes[:s] -> left, notes[s:] -> right
+    # - Crossed splits (when 2 <= len(cluster) <= 4): single-note hand crossing over accompaniment
     emit_costs: list[list[float]] = []
     splits_meta: list[list[tuple[list[int], list[int]]]] = []
+    state_masks: list[list[tuple[str, ...]]] = []
 
     for cluster in clusters:
         pitches = [int(n["midi"]) for n in cluster]
+        k_len = len(pitches)
         c_emits: list[float] = []
         c_parts: list[tuple[list[int], list[int]]] = []
-        for s in range(len(pitches) + 1):
+        c_masks: list[tuple[str, ...]] = []
+        for s in range(k_len + 1):
             left_p = pitches[:s]
             right_p = pitches[s:]
             e_cost = (
@@ -144,8 +164,38 @@ def split_hands(
             )
             c_emits.append(e_cost)
             c_parts.append((left_p, right_p))
+            c_masks.append(tuple("left" if i < s else "right" for i in range(k_len)))
+
+        if cfg.enable_hand_crossing and 2 <= k_len <= 4:
+            seen_masks = set(c_masks)
+            candidate_masks: list[tuple[str, ...]] = []
+            for solo_idx in range(k_len):
+                # Left hand crosses above to play solo_idx while right hand plays the rest
+                m_lh_solo = tuple("left" if i == solo_idx else "right" for i in range(k_len))
+                # Right hand crosses below to play solo_idx while left hand plays the rest
+                m_rh_solo = tuple("right" if i == solo_idx else "left" for i in range(k_len))
+                for m_cand in (m_lh_solo, m_rh_solo):
+                    if m_cand not in seen_masks:
+                        seen_masks.add(m_cand)
+                        candidate_masks.append(m_cand)
+
+            for m_cand in candidate_masks:
+                left_p = [pitches[i] for i in range(k_len) if m_cand[i] == "left"]
+                right_p = [pitches[i] for i in range(k_len) if m_cand[i] == "right"]
+                overlap_semi = max(0, max(left_p) - min(right_p)) if (left_p and right_p) else 0
+                e_cost = (
+                    span_cost(left_p)
+                    + span_cost(right_p)
+                    + cfg.crossing_penalty
+                    + 0.15 * float(overlap_semi)
+                )
+                c_emits.append(e_cost)
+                c_parts.append((left_p, right_p))
+                c_masks.append(m_cand)
+
         emit_costs.append(c_emits)
         splits_meta.append(c_parts)
+        state_masks.append(c_masks)
 
     # Forward Viterbi
     dp: list[list[float]] = [list(emit_costs[0])]
@@ -219,12 +269,19 @@ def split_hands(
             next_r_mean = _mean_or_none(nr)
 
         for idx, note in enumerate(cluster):
-            hand = "left" if idx < opt_s else "right"
+            hand = state_masks[t][opt_s][idx]
+            is_crossed = opt_s > len(cluster)
             note["hand"] = hand
+            if is_crossed:
+                note["hand_crossed"] = True
 
-            # Local best cost when forced into left (s > idx) vs right (s <= idx)
-            best_left = min(local_costs[s] for s in range(idx + 1, num_states))
-            best_right = min(local_costs[s] for s in range(0, idx + 1))
+            # Local best cost when forced into left vs right across all candidate states
+            best_left = min(
+                local_costs[s] for s in range(num_states) if state_masks[t][s][idx] == "left"
+            )
+            best_right = min(
+                local_costs[s] for s in range(num_states) if state_masks[t][s][idx] == "right"
+            )
 
             denom = max(best_left, best_right, 1.0)
             rel_margin = abs(best_left - best_right) / denom

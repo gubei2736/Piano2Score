@@ -33,9 +33,11 @@ from backend.pipeline.runner import (
     export_job_midi_from_state,
     extract_agent_reviews_context,
     extract_reference_suggestions,
+    redo_from_state,
     requantize_from_state,
     resolve_agent_review_patches,
     run_full_pipeline,
+    undo_from_state,
     verify_job_notes_audio,
 )
 from backend.pipeline.step0_audio_decode import AudioSecurityError, validate_audio_path
@@ -55,6 +57,8 @@ class NotePatchPayload(BaseModel):
     midi_offset: Optional[int] = None
     deleted: Optional[bool] = None
     keep_grace: Optional[bool] = None
+    duration_ql: Optional[float] = Field(default=None, gt=0.0, le=16.0)
+    onset_offset_ql: Optional[float] = Field(default=None, ge=-8.0, le=8.0)
     accept_review: Optional[bool] = None
 
 
@@ -75,6 +79,7 @@ class RequantizePayload(BaseModel):
     simplicity_mode: Optional[str] = None
     override_bpm: Optional[float] = Field(default=None, ge=24.0, le=300.0)
     reset_bpm: bool = False
+    downbeat_offset: Optional[int] = Field(default=None, ge=-16, le=16)
     note_patches: list[NotePatchPayload] = Field(default_factory=list)
     added_notes: list[AddedNotePayload] = Field(default_factory=list)
 
@@ -120,6 +125,8 @@ class PatchDecision(BaseModel):
     midi_offset: Optional[int] = Field(default=None, ge=-36, le=36)
     deleted: Optional[bool] = None
     keep_grace: Optional[bool] = None
+    duration_ql: Optional[float] = Field(default=None, gt=0.0, le=16.0)
+    onset_offset_ql: Optional[float] = Field(default=None, ge=-8.0, le=8.0)
     accept_review: Optional[bool] = None
 
 
@@ -140,6 +147,7 @@ class AgentReviewResolvePayload(BaseModel):
     expected_revision: Optional[int] = None
     include_result: Optional[bool] = None
     decisions: list[AgentReviewDecisionPayload] = Field(default_factory=list)
+    added_notes: list[AddedNotePayload] = Field(default_factory=list)
 
 
 class NotesVerifyPayload(BaseModel):
@@ -419,6 +427,16 @@ def create_app(
                 patch["keep_grace"] = True
             elif keep_grace_val is False:
                 patch["keep_grace"] = False
+
+            dur_val = getattr(d, "duration_ql", None)
+            if dur_val is not None:
+                patch["duration_ql"] = round(float(dur_val), 4)
+
+            onset_off_val = getattr(d, "onset_offset_ql", None)
+            if onset_off_val is not None:
+                patch["onset_offset_ql"] = round(
+                    float(prev.get("onset_offset_ql", 0.0)) + float(onset_off_val), 4
+                )
 
             accept_val = getattr(d, "accept_review", None)
             patch["accept_review"] = False if accept_val is False else True
@@ -764,6 +782,7 @@ def create_app(
         next_state, result, changed, rerendered = resolve_agent_review_patches(
             state=state,
             note_patches=resolved_patches,
+            added_notes=[an.model_dump() for an in payload.added_notes],
         )
         if changed:
             if state.get("staged"):
@@ -836,6 +855,7 @@ def create_app(
             simplicity_mode=payload.simplicity_mode,
             override_bpm=payload.override_bpm,
             reset_bpm=payload.reset_bpm,
+            downbeat_offset=payload.downbeat_offset,
             note_patches=[p.model_dump() for p in payload.note_patches],
             added_notes=[an.model_dump() for an in payload.added_notes],
         )
@@ -857,6 +877,52 @@ def create_app(
         }
         store.publish_event(job_id, "requantized", evt_data)
         store.publish_global("job_updated", evt_data)
+        return result
+
+    @app.post("/api/v1/jobs/{job_id}/undo")
+    def undo_job(job_id: str):
+        _, state = _load_job_state(job_id)
+        next_state, result, changed = undo_from_state(state)
+        if changed:
+            if state.get("staged"):
+                next_state["staged"] = True
+                next_state["staged_at"] = time.time()
+            store.save_state_to_disk(job_id, next_state)
+            pending_count = sum(
+                1 for n in result.get("notes_metadata", []) if not n.get("deleted", False) and n.get("needs_review")
+            )
+            evt_data = {
+                "job_id": job_id,
+                "revision": next_state.get("revision"),
+                "updated_at": next_state.get("updated_at"),
+                "pending_review_count": pending_count,
+                "source": "undo",
+            }
+            store.publish_event(job_id, "undo", evt_data)
+            store.publish_global("job_updated", evt_data)
+        return result
+
+    @app.post("/api/v1/jobs/{job_id}/redo")
+    def redo_job(job_id: str):
+        _, state = _load_job_state(job_id)
+        next_state, result, changed = redo_from_state(state)
+        if changed:
+            if state.get("staged"):
+                next_state["staged"] = True
+                next_state["staged_at"] = time.time()
+            store.save_state_to_disk(job_id, next_state)
+            pending_count = sum(
+                1 for n in result.get("notes_metadata", []) if not n.get("deleted", False) and n.get("needs_review")
+            )
+            evt_data = {
+                "job_id": job_id,
+                "revision": next_state.get("revision"),
+                "updated_at": next_state.get("updated_at"),
+                "pending_review_count": pending_count,
+                "source": "redo",
+            }
+            store.publish_event(job_id, "redo", evt_data)
+            store.publish_global("job_updated", evt_data)
         return result
 
     @app.get("/api/v1/jobs/{job_id}/audio")

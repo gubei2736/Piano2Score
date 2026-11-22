@@ -82,6 +82,9 @@ export interface JobResultResponse {
   audio_url?: string;
   simplicity_mode?: SimplicityMode;
   duration_sec?: number;
+  downbeat_offset?: number;
+  can_undo?: boolean;
+  can_redo?: boolean;
   patches_by_id?: Record<string, NotePatch>;
   revision?: number;
   updated_at?: number;
@@ -93,6 +96,8 @@ export interface NotePatch {
   midi_offset?: number;
   deleted?: boolean;
   keep_grace?: boolean;
+  duration_ql?: number;
+  onset_offset_ql?: number;
   accept_review?: boolean;
 }
 
@@ -113,6 +118,7 @@ export interface RequantizeRequest {
   simplicity_mode?: SimplicityMode;
   override_bpm?: number;
   reset_bpm?: boolean;
+  downbeat_offset?: number;
   note_patches?: NotePatch[];
   added_notes?: AddedNotePayload[];
 }
@@ -125,6 +131,9 @@ export interface RequantizeResponse {
   time_signature_is_heuristic: boolean;
   average_bpm: number;
   base_bpm?: number;
+  downbeat_offset?: number;
+  can_undo?: boolean;
+  can_redo?: boolean;
   acc_confidence_estimate: number;
   musicxml_content: string;
   time_map: TimeMapPoint[];

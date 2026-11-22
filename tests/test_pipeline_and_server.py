@@ -1442,3 +1442,102 @@ def test_agent_api_p0_p1_p2_architecture_upgrade(tmp_path: Path) -> None:
         assert refs[0]["source_job_id"] == job_a
         assert refs[0]["trust_level"] == "finalized"
         assert refs[0]["matched_count"] >= 2
+
+
+def test_polyphonic_voices_tuplets_hand_crossing_and_undo_redo(tmp_path: Path) -> None:
+    # 1. Dual-voice polyphony (Voice 1 + Voice 2), local triplet (3:2 tuplet), dynamics & staccato
+    notes = [
+        # Right hand held melody C5 (2.0 ql) while inner voice plays E4 (0.5 ql) & G4 (0.5 ql)
+        {"id": "rh_mel", "midi": 72, "t_on": 0.0, "t_off": 2.0, "velocity": 92, "hand": "right", "p_conf": 0.96},
+        {"id": "rh_in1", "midi": 64, "t_on": 0.5, "t_off": 0.95, "velocity": 68, "hand": "right", "p_conf": 0.94},
+        {"id": "rh_in2", "midi": 67, "t_on": 1.0, "t_off": 1.45, "velocity": 70, "hand": "right", "p_conf": 0.94},
+        # Beat 3 (q_on = 2.0..3.0): triplet 8ths at 2.0, 2.333, 2.667
+        {"id": "rh_t1", "midi": 74, "t_on": 2.00, "t_off": 2.31, "velocity": 85, "hand": "right", "p_conf": 0.95},
+        {"id": "rh_t2", "midi": 76, "t_on": 2.333, "t_off": 2.64, "velocity": 85, "hand": "right", "p_conf": 0.95},
+        {"id": "rh_t3", "midi": 77, "t_on": 2.667, "t_off": 2.97, "velocity": 85, "hand": "right", "p_conf": 0.95},
+        # Beat 4 (q_on = 3.0): crisp unpedaled staccato note (physical duration 0.08s)
+        {"id": "rh_stac", "midi": 79, "t_on": 3.00, "t_off": 3.08, "velocity": 88, "hand": "right", "p_conf": 0.95},
+    ]
+    xml_out, _, meta_out, _ = build_musicxml_and_metadata(
+        notes=notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=lambda s: float(s),  # 60 BPM: 1 sec == 1 ql
+        time_signature="4/4",
+        average_bpm=60.0,
+    )
+    assert "<voice>1</voice>" in xml_out and "<voice>2</voice>" in xml_out
+    assert "<actual-notes>3</actual-notes>" in xml_out
+    assert "<dynamics" in xml_out
+    assert "<staccato" in xml_out
+    meta_by_id = {m["id"]: m for m in meta_out}
+    # Held melody note is preserved at 2.0 ql instead of being truncated to 0.5 ql
+    assert meta_by_id["rh_mel"]["duration_ql"] == 2.0
+
+    # 2. Hand crossing in split_hands: LH starts at G2 (43) below RH ostinato (60, 64, 67), then crosses above to A5 (81)
+    crossing_input = [
+        {"id": "c0_l", "midi": 43, "t_on": 0.0, "t_off": 0.3, "velocity": 84, "p_conf": 0.95},
+        {"id": "c0_r1", "midi": 60, "t_on": 0.0, "t_off": 0.3, "velocity": 70, "p_conf": 0.95},
+        {"id": "c0_r2", "midi": 64, "t_on": 0.0, "t_off": 0.3, "velocity": 70, "p_conf": 0.95},
+        {"id": "c0_r3", "midi": 67, "t_on": 0.0, "t_off": 0.3, "velocity": 70, "p_conf": 0.95},
+        {"id": "c1_l", "midi": 81, "t_on": 0.35, "t_off": 0.7, "velocity": 86, "p_conf": 0.95},
+        {"id": "c1_r1", "midi": 60, "t_on": 0.35, "t_off": 0.7, "velocity": 70, "p_conf": 0.95},
+        {"id": "c1_r2", "midi": 64, "t_on": 0.35, "t_off": 0.7, "velocity": 70, "p_conf": 0.95},
+        {"id": "c1_r3", "midi": 67, "t_on": 0.35, "t_off": 0.7, "velocity": 70, "p_conf": 0.95},
+    ]
+    split_res = {n["id"]: n for n in split_hands(crossing_input)}
+    assert split_res["c1_l"]["hand"] == "left"
+    assert split_res["c1_l"].get("hand_crossed") is True
+    assert split_res["c1_r1"]["hand"] == "right"
+
+    # 3. Server editing: duration_ql, onset_offset_ql, added_notes, downbeat_offset, Undo & Redo
+    data_dir, job_id = _seed_agent_test_job(tmp_path, job_id="job_edit_undo")
+    token = "undo_token_999"
+    app = create_app(data_dir=data_dir, auth_token=token)
+    headers = {"X-P2S-Token": token}
+
+    with TestClient(app) as client:
+        rq_resp = client.post(
+            f"/api/v1/jobs/{job_id}/requantize",
+            headers=headers,
+            json={
+                "downbeat_offset": 1,
+                "note_patches": [
+                    {"id": "n_review_split", "duration_ql": 2.0, "onset_offset_ql": 0.5}
+                ],
+                "added_notes": [
+                    {
+                        "id": "user_inserted_1",
+                        "midi": 76,
+                        "onset_sec": 1.0,
+                        "duration_ql": 1.5,
+                        "hand": "right",
+                        "velocity": 84,
+                    }
+                ],
+            },
+        )
+        assert rq_resp.status_code == 200
+        rq_body = rq_resp.json()
+        assert rq_body["downbeat_offset"] == 1
+        assert rq_body["can_undo"] is True
+        assert rq_body["can_redo"] is False
+        rq_notes = {n["id"]: n for n in rq_body["notes_metadata"]}
+        assert rq_notes["n_review_split"]["duration_ql"] == 2.0
+        assert "user_inserted_1" in rq_notes
+        assert rq_notes["user_inserted_1"]["duration_ql"] == 1.5
+
+        # Undo restores initial state
+        undo_resp = client.post(f"/api/v1/jobs/{job_id}/undo", headers=headers)
+        assert undo_resp.status_code == 200
+        undo_body = undo_resp.json()
+        assert undo_body["downbeat_offset"] == 0
+        assert undo_body["can_redo"] is True
+        undo_notes = {n["id"]: n for n in undo_body["notes_metadata"]}
+        assert "user_inserted_1" not in undo_notes
+
+        # Redo re-applies the edit snapshot
+        redo_resp = client.post(f"/api/v1/jobs/{job_id}/redo", headers=headers)
+        assert redo_resp.status_code == 200
+        redo_body = redo_resp.json()
+        assert redo_body["downbeat_offset"] == 1
+        assert "user_inserted_1" in {n["id"]: n for n in redo_body["notes_metadata"]}

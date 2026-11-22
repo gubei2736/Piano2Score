@@ -78,11 +78,34 @@ def _apply_patches_to_notes(
                 n["keep_grace"] = True
                 n["needs_review"] = False
                 n["user_edited"] = True
+            if isinstance(patch.get("duration_ql"), (int, float)) and float(patch["duration_ql"]) > 0.0:
+                n["override_duration_ql"] = round(float(patch["duration_ql"]), 4)
+                n["needs_review"] = False
+                n["user_edited"] = True
+            if isinstance(patch.get("onset_offset_ql"), (int, float)):
+                n["onset_offset_ql"] = round(float(patch["onset_offset_ql"]), 4)
+                n["needs_review"] = False
+                n["user_edited"] = True
             if patch.get("accept_review") is True:
                 n["needs_review"] = False
                 n["user_edited"] = True
         patched.append(n)
     return patched
+
+
+def _capture_edit_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    """Capture a lightweight snapshot of mutable score edits for Undo/Redo."""
+    return {
+        "patches_by_id": copy.deepcopy(state.get("patches_by_id") or {}),
+        "user_added_notes": copy.deepcopy(state.get("user_added_notes") or []),
+        "active_key": state.get("active_key"),
+        "key_is_heuristic": bool(state.get("key_is_heuristic", True)),
+        "active_time_signature": state.get("active_time_signature"),
+        "time_signature_is_heuristic": bool(state.get("time_signature_is_heuristic", True)),
+        "override_bpm": state.get("override_bpm"),
+        "simplicity_mode": state.get("simplicity_mode", "standard"),
+        "downbeat_offset": int(state.get("downbeat_offset") or 0),
+    }
 
 
 def run_full_pipeline(
@@ -221,8 +244,11 @@ def requantize_from_state(
     reset_bpm: bool = False,
     note_patches: Optional[list[dict[str, Any]]] = None,
     added_notes: Optional[list[dict[str, Any]]] = None,
+    downbeat_offset: Optional[int] = None,
+    push_history: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fast disk-backed requantization without re-running acoustic neural networks."""
+    prev_snapshot = _capture_edit_snapshot(state)
     next_state = copy.deepcopy(state)
     job_id = str(next_state["job_id"])
 
@@ -235,6 +261,11 @@ def requantize_from_state(
     key_is_heuristic = False if override_key is not None else bool(next_state.get("key_is_heuristic", True))
 
     active_simplicity = simplicity_mode or next_state.get("simplicity_mode", "standard")
+    active_downbeat_offset = (
+        int(downbeat_offset)
+        if downbeat_offset is not None
+        else int(next_state.get("downbeat_offset") or 0)
+    )
     quantize_grid = next_state.get("quantize_grid", "1/16")
     enable_pedal_clean = bool(next_state.get("enable_pedal_clean", True))
 
@@ -269,6 +300,7 @@ def requantize_from_state(
         beats=next_state["beats"],
         time_signature=active_ts,
         downbeats=next_state.get("downbeats"),
+        downbeat_offset=active_downbeat_offset,
     )
     detected_bpm = round(float(detected_bpm), 1)
     # When time signature changes without manual BPM lock, track the new meter's tactus BPM cleanly
@@ -321,6 +353,11 @@ def requantize_from_state(
             "is_user_added": True,
             "user_edited": True,
             "hand": un.get("hand") or "right",
+            **(
+                {"override_duration_ql": float(un["duration_ql"])}
+                if isinstance(un.get("duration_ql"), (int, float)) and float(un["duration_ql"]) > 0
+                else {}
+            ),
         })
         if un.get("hand"):
             if un_id not in patches_by_id:
@@ -361,6 +398,24 @@ def requantize_from_state(
     next_revision = int(next_state.get("revision") or 1) + 1
     now_ts = round(time.time(), 3)
 
+    next_state["active_time_signature"] = active_ts
+    next_state["time_signature_is_heuristic"] = ts_is_heuristic
+    next_state["active_key"] = resolved_key
+    next_state["key_is_heuristic"] = key_is_heuristic
+    next_state["base_bpm"] = base_bpm
+    next_state["override_bpm"] = stored_override_bpm
+    next_state["simplicity_mode"] = active_simplicity
+    next_state["downbeat_offset"] = active_downbeat_offset
+    next_state["patches_by_id"] = patches_by_id
+
+    if push_history and _capture_edit_snapshot(next_state) != prev_snapshot:
+        undo_stack = list(next_state.get("undo_stack") or [])
+        undo_stack.append(prev_snapshot)
+        if len(undo_stack) > 30:
+            undo_stack = undo_stack[-30:]
+        next_state["undo_stack"] = undo_stack
+        next_state["redo_stack"] = []
+
     result = {
         "job_id": job_id,
         "title": title,
@@ -371,6 +426,7 @@ def requantize_from_state(
         "time_signature_is_heuristic": ts_is_heuristic,
         "average_bpm": average_bpm,
         "base_bpm": base_bpm,
+        "downbeat_offset": active_downbeat_offset,
         "acc_confidence_estimate": acc_conf,
         "musicxml_content": musicxml,
         "time_map": time_map,
@@ -380,18 +436,12 @@ def requantize_from_state(
         "simplicity_mode": active_simplicity,
         "duration_sec": next_state.get("duration_sec"),
         "patches_by_id": patches_by_id,
+        "can_undo": len(next_state.get("undo_stack") or []) > 0,
+        "can_redo": len(next_state.get("redo_stack") or []) > 0,
         "revision": next_revision,
         "updated_at": now_ts,
     }
 
-    next_state["active_time_signature"] = active_ts
-    next_state["time_signature_is_heuristic"] = ts_is_heuristic
-    next_state["active_key"] = resolved_key
-    next_state["key_is_heuristic"] = key_is_heuristic
-    next_state["base_bpm"] = base_bpm
-    next_state["override_bpm"] = stored_override_bpm
-    next_state["simplicity_mode"] = active_simplicity
-    next_state["patches_by_id"] = patches_by_id
     next_state["revision"] = next_revision
     next_state["updated_at"] = now_ts
     next_state["latest_result"] = result
@@ -399,25 +449,75 @@ def requantize_from_state(
     return next_state, result
 
 
+def undo_from_state(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Pop the latest snapshot from undo_stack and requantize without losing redo history."""
+    undo_stack = list(state.get("undo_stack") or [])
+    if not undo_stack:
+        latest = state.get("latest_result") or {}
+        return state, latest, False
+
+    curr_snap = _capture_edit_snapshot(state)
+    target_snap = undo_stack.pop()
+    redo_stack = list(state.get("redo_stack") or [])
+    redo_stack.append(curr_snap)
+
+    restored = copy.deepcopy(state)
+    restored.update(target_snap)
+    restored["undo_stack"] = undo_stack
+    restored["redo_stack"] = redo_stack[-30:]
+    next_state, result = requantize_from_state(restored, push_history=False)
+    return next_state, result, True
+
+
+def redo_from_state(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Pop the latest snapshot from redo_stack and requantize."""
+    redo_stack = list(state.get("redo_stack") or [])
+    if not redo_stack:
+        latest = state.get("latest_result") or {}
+        return state, latest, False
+
+    curr_snap = _capture_edit_snapshot(state)
+    target_snap = redo_stack.pop()
+    undo_stack = list(state.get("undo_stack") or [])
+    undo_stack.append(curr_snap)
+
+    restored = copy.deepcopy(state)
+    restored.update(target_snap)
+    restored["undo_stack"] = undo_stack[-30:]
+    restored["redo_stack"] = redo_stack
+    next_state, result = requantize_from_state(restored, push_history=False)
+    return next_state, result, True
+
+
 def resolve_agent_review_patches(
     state: dict[str, Any],
     note_patches: Optional[list[dict[str, Any]]] = None,
+    added_notes: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
     """Apply agent review decisions efficiently.
 
     Returns ``(next_state, result, changed, rerendered)``:
     - No-op requests skip both music21 rendering and revision increments.
     - Metadata-only accept/review-flag updates mutate cached metadata in O(1) without music21.
-    - Structural changes (delete, hand reassignment, transpose, keep_grace) invoke full requantize.
+    - Structural changes (delete, hand reassignment, transpose, keep_grace, duration/onset, added_notes) invoke full requantize.
     """
     incoming = [dict(p) for p in (note_patches or []) if p.get("id")]
+    incoming_added = [dict(a) for a in (added_notes or []) if isinstance(a.get("midi"), (int, float))]
     latest = state.get("latest_result")
     prev_patches: dict[str, dict[str, Any]] = dict(state.get("patches_by_id") or {})
 
-    if not incoming:
+    if not incoming and not incoming_added:
         if isinstance(latest, dict):
             return state, latest, False, False
         next_state, result = requantize_from_state(state=state, note_patches=[])
+        return next_state, result, True, True
+
+    if incoming_added:
+        next_state, result = requantize_from_state(
+            state=state,
+            note_patches=incoming,
+            added_notes=incoming_added,
+        )
         return next_state, result, True, True
 
     merged_patches: dict[str, dict[str, Any]] = {
@@ -467,6 +567,9 @@ def resolve_agent_review_patches(
             ):
                 needs_rerender = True
                 break
+            if isinstance(p.get("duration_ql"), (int, float)) or isinstance(p.get("onset_offset_ql"), (int, float)):
+                needs_rerender = True
+                break
 
             if p.get("accept_review") is True and bool(cur_meta.get("needs_review", False)):
                 review_state_changed = True
@@ -477,6 +580,7 @@ def resolve_agent_review_patches(
             if not patches_changed and not review_state_changed:
                 return state, latest, False, False
 
+            prev_snapshot = _capture_edit_snapshot(state)
             next_state = copy.deepcopy(state)
             next_result = copy.deepcopy(latest)
             next_rev = int(next_state.get("revision") or 1) + 1
@@ -497,7 +601,14 @@ def resolve_agent_review_patches(
                 elif p.get("accept_review") is False:
                     target["needs_review"] = True
 
+            undo_stack = list(next_state.get("undo_stack") or [])
+            undo_stack.append(prev_snapshot)
+            next_state["undo_stack"] = undo_stack[-30:]
+            next_state["redo_stack"] = []
+
             next_result["patches_by_id"] = merged_patches
+            next_result["can_undo"] = True
+            next_result["can_redo"] = False
             next_result["revision"] = next_rev
             next_result["updated_at"] = now_ts
 

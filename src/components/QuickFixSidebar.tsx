@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Bot, CheckCircle2, Copy, Minus, Play, Plus, RotateCcw, Sparkles } from "lucide-react";
+import { Bot, CheckCircle2, Copy, Minus, Play, Plus, Redo2, RotateCcw, Sparkles, Undo2 } from "lucide-react";
 import type { NoteMetadata, NotePatch, SimplicityMode } from "../types/api";
 
 interface QuickFixSidebarProps {
@@ -9,6 +9,9 @@ interface QuickFixSidebarProps {
   timeSignatureIsHeuristic: boolean;
   averageBpm: number;
   baseBpm?: number;
+  downbeatOffset?: number;
+  canUndo?: boolean;
+  canRedo?: boolean;
   simplicityMode: SimplicityMode;
   accConfidenceEstimate: number;
   notesMetadata: NoteMetadata[];
@@ -20,6 +23,9 @@ interface QuickFixSidebarProps {
   onChangeTimeSignature: (newTs: string) => void;
   onChangeBpm: (newBpm: number) => void;
   onResetBpm?: () => void;
+  onChangeDownbeatOffset?: (nextOffset: number) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onChangeSimplicity: (mode: SimplicityMode) => void;
   onApplyPatch: (patch: NotePatch, resolvedMessage?: string) => void;
   onAcceptAllReviews: () => void;
@@ -58,6 +64,9 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   timeSignatureIsHeuristic,
   averageBpm,
   baseBpm,
+  downbeatOffset = 0,
+  canUndo = false,
+  canRedo = false,
   simplicityMode,
   accConfidenceEstimate,
   notesMetadata,
@@ -69,6 +78,9 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
   onChangeTimeSignature,
   onChangeBpm,
   onResetBpm,
+  onChangeDownbeatOffset,
+  onUndo,
+  onRedo,
   onChangeSimplicity,
   onApplyPatch,
   onAcceptAllReviews,
@@ -125,6 +137,8 @@ export const QuickFixSidebar: React.FC<QuickFixSidebarProps> = ({
           getNotes: `GET /api/v1/jobs/${agentInfoSummary.jobId}/notes`,
           validateReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/validate`,
           resolveReviews: `POST /api/v1/jobs/${agentInfoSummary.jobId}/reviews/resolve?include_result=false`,
+          undo: `POST /api/v1/jobs/${agentInfoSummary.jobId}/undo`,
+          redo: `POST /api/v1/jobs/${agentInfoSummary.jobId}/redo`,
           pollEvents: `GET /api/v1/jobs/${agentInfoSummary.jobId}/events?since=0`,
         },
       },
@@ -208,11 +222,41 @@ ${configJson}`;
       <div className="p-4 border-b space-y-3" style={{ borderColor: "var(--border-subtle)" }}>
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold">乐谱全局设定</h2>
-          {isRequantizing && (
-            <span className="text-[11px]" style={{ color: "var(--accent-primary)" }}>
-              重排中...
-            </span>
-          )}
+          <div className="flex items-center gap-1.5">
+            {isRequantizing && (
+              <span className="text-[11px]" style={{ color: "var(--accent-primary)" }}>
+                重排中...
+              </span>
+            )}
+            {onUndo && (
+              <button
+                type="button"
+                data-testid="undo-btn"
+                disabled={!canUndo || isRequantizing}
+                onClick={onUndo}
+                className="w-6 h-6 rounded border inline-flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+                title="撤销上一步修改 (Ctrl+Z)"
+                aria-label="撤销"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onRedo && (
+              <button
+                type="button"
+                data-testid="redo-btn"
+                disabled={!canRedo || isRequantizing}
+                onClick={onRedo}
+                className="w-6 h-6 rounded border inline-flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+                title="重做修改 (Ctrl+Y)"
+                aria-label="重做"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
@@ -404,6 +448,49 @@ ${configJson}`;
             <option value="simplified">初学者简化版 (自动过滤装饰音)</option>
           </select>
         </div>
+
+        {onChangeDownbeatOffset && (
+          <div className="flex items-center justify-between pt-0.5">
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              强拍小节线对齐 {downbeatOffset ? `(偏移 ${downbeatOffset > 0 ? `+${downbeatOffset}` : downbeatOffset} 拍)` : "(默认)"}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="downbeat-shift-left"
+                disabled={isRequantizing}
+                onClick={() => onChangeDownbeatOffset(downbeatOffset - 1)}
+                className="h-6 px-2 rounded border text-[11px] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+                title="小节第一拍向左偏移 1 拍"
+              >
+                -1 拍
+              </button>
+              <button
+                type="button"
+                data-testid="downbeat-shift-right"
+                disabled={isRequantizing}
+                onClick={() => onChangeDownbeatOffset(downbeatOffset + 1)}
+                className="h-6 px-2 rounded border text-[11px] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--ink-primary)" }}
+                title="小节第一拍向右偏移 1 拍 (弱起对齐)"
+              >
+                +1 拍
+              </button>
+              {downbeatOffset !== 0 && (
+                <button
+                  type="button"
+                  disabled={isRequantizing}
+                  onClick={() => onChangeDownbeatOffset(0)}
+                  className="h-6 px-1.5 rounded text-[11px] hover:underline disabled:opacity-40"
+                  style={{ color: "var(--accent-primary)" }}
+                >
+                  重置
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Middle: AI Proofreading Queue */}

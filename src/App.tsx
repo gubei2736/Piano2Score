@@ -1217,6 +1217,10 @@ export function App(): React.ReactElement {
           typeof p.midi_offset === "number"
             ? (prev.midi_offset || 0) + p.midi_offset
             : prev.midi_offset,
+        onset_offset_ql:
+          typeof p.onset_offset_ql === "number"
+            ? Math.round(((prev.onset_offset_ql || 0) + p.onset_offset_ql) * 1000) / 1000
+            : prev.onset_offset_ql,
       };
     }
 
@@ -1317,6 +1321,7 @@ export function App(): React.ReactElement {
         simplicity_mode: req.simplicity_mode ?? activeResult.simplicity_mode ?? "standard",
         ...(typeof req.override_bpm === "number" ? { override_bpm: req.override_bpm } : {}),
         ...(req.reset_bpm ? { reset_bpm: true } : {}),
+        ...(typeof req.downbeat_offset === "number" ? { downbeat_offset: req.downbeat_offset } : {}),
         note_patches: Object.values(nextPatches),
         ...(req.added_notes ? { added_notes: req.added_notes } : {}),
       };
@@ -1372,6 +1377,96 @@ export function App(): React.ReactElement {
       setIsRequantizing(false);
     }
   };
+
+  const handleUndoOrRedo = useCallback(
+    async (direction: "undo" | "redo") => {
+      if (!activeTrack || !activeResult || activeTrack.isDemo || !backendConfig || isRequantizing) {
+        return;
+      }
+      setIsRequantizing(true);
+      try {
+        const resp = await fetch(
+          `${backendConfig.baseUrl}/api/v1/jobs/${activeTrack.id}/${direction}`,
+          {
+            method: "POST",
+            headers: { "X-P2S-Token": backendConfig.token },
+          }
+        );
+        if (!resp.ok) {
+          throw new Error(`${direction === "undo" ? "撤销" : "重做"}失败 (${resp.status})`);
+        }
+        const data = (await resp.json()) as RequantizeResponse;
+        if (typeof data.revision === "number") {
+          lastHandledRevisionRef.current[activeTrack.id] = data.revision;
+        }
+        const updatedResult: JobResultResponse = {
+          ...activeResult,
+          ...data,
+        };
+        const syncedPatches = data.patches_by_id ?? {};
+        setTracks((prev) => ({
+          ...prev,
+          [activeTrack.id]: {
+            ...activeTrack,
+            result: updatedResult,
+            patchesById: syncedPatches,
+          },
+        }));
+        if (stagedDraftsMap[activeTrack.id]) {
+          syncStagedDraft(
+            activeTrack.id,
+            updatedResult.audio_filename || activeTrack.title,
+            updatedResult,
+            syncedPatches,
+            activeTrack.isDemo
+          );
+        }
+        if (selectedNote) {
+          const refreshed = data.notes_metadata.find((n) => n.id === selectedNote.id) || null;
+          setSelectedNote(refreshed && !refreshed.deleted ? refreshed : null);
+        }
+        showToast(direction === "undo" ? "已撤销上一步修改" : "已重做修改");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "操作失败");
+      } finally {
+        setIsRequantizing(false);
+      }
+    },
+    [
+      activeTrack,
+      activeResult,
+      backendConfig,
+      isRequantizing,
+      stagedDraftsMap,
+      syncStagedDraft,
+      selectedNote,
+      showToast,
+    ]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === "z" && !e.shiftKey) {
+          if (activeResult?.can_undo) {
+            e.preventDefault();
+            void handleUndoOrRedo("undo");
+          }
+        } else if (e.key.toLowerCase() === "y" || (e.key.toLowerCase() === "z" && e.shiftKey)) {
+          if (activeResult?.can_redo) {
+            e.preventDefault();
+            void handleUndoOrRedo("redo");
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeResult?.can_undo, activeResult?.can_redo, handleUndoOrRedo]);
 
   const handleAcceptAllReviews = () => {
     if (!activeResult) return;
@@ -1773,6 +1868,9 @@ export function App(): React.ReactElement {
                   selectedNote={selectedNote}
                   onSelectNote={setSelectedNote}
                   onApplyPatch={(patch, msg) => applyRequantize({ note_patches: [patch] }, msg)}
+                  onInsertNote={(note, msg) =>
+                    applyRequantize({ added_notes: [note] }, msg || "已在当前拍位补加音符")
+                  }
                   toastMessage={toastMessage}
                   isDark={isDark}
                   forceLightPaper={forceLightPaper}
@@ -1841,6 +1939,9 @@ export function App(): React.ReactElement {
             timeSignatureIsHeuristic={activeResult.time_signature_is_heuristic}
             averageBpm={activeResult.average_bpm}
             baseBpm={activeResult.base_bpm}
+            downbeatOffset={activeResult.downbeat_offset ?? 0}
+            canUndo={Boolean(activeResult.can_undo)}
+            canRedo={Boolean(activeResult.can_redo)}
             simplicityMode={activeResult.simplicity_mode || "standard"}
             accConfidenceEstimate={activeResult.acc_confidence_estimate}
             notesMetadata={activeResult.notes_metadata}
@@ -1875,6 +1976,16 @@ export function App(): React.ReactElement {
                 `已恢复原曲识别速度 ♩ = ${Math.round(activeResult.base_bpm || activeResult.average_bpm)} BPM`
               )
             }
+            onChangeDownbeatOffset={(downbeat_offset) =>
+              applyRequantize(
+                { downbeat_offset },
+                downbeat_offset === 0
+                  ? "已重置小节第一拍对齐"
+                  : `已将强拍小节线偏移 ${downbeat_offset > 0 ? `+${downbeat_offset}` : downbeat_offset} 拍`
+              )
+            }
+            onUndo={() => void handleUndoOrRedo("undo")}
+            onRedo={() => void handleUndoOrRedo("redo")}
             onChangeSimplicity={(simplicity_mode) =>
               applyRequantize(
                 { simplicity_mode },

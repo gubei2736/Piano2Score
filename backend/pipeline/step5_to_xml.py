@@ -5,15 +5,17 @@ from __future__ import annotations
 import io
 import math
 from collections import defaultdict
+from fractions import Fraction
 from typing import Any, Callable, Optional
 
 import music21
-from music21 import chord, clef, expressions, key, meter, note, pitch, stream, tempo, tie
+from music21 import articulations, chord, clef, dynamics, expressions, key, meter, note, pitch, stream, tempo, tie
 from music21.musicxml import m21ToXml
 import pretty_midi
 
 
 COMPOUND_METERS = {"6/8", "9/8", "12/8"}
+_SPELLING_CACHE: dict[tuple[Any, ...], dict[str, tuple[str, int]]] = {}
 
 
 def parse_time_signature(ts_str: str) -> tuple[int, int, float]:
@@ -350,6 +352,14 @@ def _compute_contextual_spellings(
     return spellings
 
 
+def _to_exact_ql(val: float) -> float | Fraction:
+    """Convert quarterLength float to exact Fraction when on triplet (1/3, 1/6) grid, else clean float."""
+    n24 = round(float(val) * 24.0)
+    if abs(float(val) * 24.0 - n24) <= 1e-3 and (n24 % 3 != 0):
+        return Fraction(max(1, n24), 24)
+    return round(float(val), 6)
+
+
 def _make_note_or_chord(
     pitches: list[int],
     dur_ql: float,
@@ -357,6 +367,8 @@ def _make_note_or_chord(
     key_obj: Optional[key.Key] = None,
     diatonic_map: Optional[dict[int, tuple[str, int]]] = None,
     spell_overrides: Optional[dict[int, tuple[str, int]]] = None,
+    stem_direction: Optional[str] = None,
+    is_staccato: bool = False,
 ) -> note.NotRest:
     unique_pitches = sorted(set(pitches))
     spelled = [
@@ -372,9 +384,13 @@ def _make_note_or_chord(
         el: note.NotRest = note.Note(spelled[0])
     else:
         el = chord.Chord(spelled)
-    el.duration = music21.duration.Duration(dur_ql)
+    el.duration = music21.duration.Duration(_to_exact_ql(dur_ql))
     if tie_type is not None:
         el.tie = tie.Tie(tie_type)
+    if stem_direction in {"up", "down"}:
+        el.stemDirection = stem_direction
+    if is_staccato and tie_type is None:
+        el.articulations.append(articulations.Staccato())
     return el
 
 
@@ -385,14 +401,14 @@ def _decompose_clean_duration(dur_ql: float, grid_ql: float) -> float:
 
 
 def _fill_measure_rests(
-    m: stream.Measure,
+    m: stream.Stream,
     bar_ql: float,
     occupied_spans: list[tuple[float, float]],
 ) -> None:
-    """Insert exact rests into uncovered gaps inside a single measure."""
+    """Insert exact rests into uncovered gaps inside a single measure or voice."""
     if not occupied_spans:
         r = note.Rest()
-        r.duration = music21.duration.Duration(bar_ql)
+        r.duration = music21.duration.Duration(_to_exact_ql(bar_ql))
         m.insert(0.0, r)
         return
 
@@ -402,27 +418,69 @@ def _fill_measure_rests(
     for s, e in sorted_spans:
         s = max(0.0, min(bar_ql, s))
         e = max(s, min(bar_ql, e))
-        if e - s <= 1e-6:
+        if e - s <= 1e-5:
             continue
-        if not merged or s > merged[-1][1] + 1e-6:
+        if not merged or s > merged[-1][1] + 1e-5:
             merged.append([s, e])
         else:
             merged[-1][1] = max(merged[-1][1], e)
 
     cursor = 0.0
     for s, e in merged:
-        if s - cursor > 1e-4:
-            gap = round(s - cursor, 6)
+        if s - cursor > 1e-3:
+            gap = s - cursor
             r = note.Rest()
-            r.duration = music21.duration.Duration(gap)
-            m.insert(cursor, r)
+            r.duration = music21.duration.Duration(_to_exact_ql(gap))
+            m.insert(_to_exact_ql(cursor), r)
         cursor = max(cursor, e)
 
-    if bar_ql - cursor > 1e-4:
-        gap = round(bar_ql - cursor, 6)
+    if bar_ql - cursor > 1e-3:
+        gap = bar_ql - cursor
         r = note.Rest()
-        r.duration = music21.duration.Duration(gap)
-        m.insert(cursor, r)
+        r.duration = music21.duration.Duration(_to_exact_ql(gap))
+        m.insert(_to_exact_ql(cursor), r)
+
+
+def _velocity_to_dynamic_mark(vel: float) -> str:
+    if vel < 34:
+        return "pp"
+    if vel < 50:
+        return "p"
+    if vel < 66:
+        return "mp"
+    if vel < 84:
+        return "mf"
+    if vel < 102:
+        return "f"
+    return "ff"
+
+
+def _detect_triplet_beats(
+    raw_items: list[tuple[str, float]],
+    time_signature: str,
+    simplicity_mode: str,
+) -> set[tuple[str, int]]:
+    """Identify (hand, beat_index) beats whose interior onsets clearly align to 1/3 triplet subdivisions."""
+    if simplicity_mode == "simplified" or time_signature in COMPOUND_METERS:
+        return set()
+    fracs_by_beat: dict[tuple[str, int], list[float]] = defaultdict(list)
+    for hand, q_raw in raw_items:
+        b_idx = int(math.floor(max(0.0, q_raw) + 1e-6))
+        frac = max(0.0, q_raw) - b_idx
+        if 0.14 <= frac <= 0.86:
+            fracs_by_beat[(hand, b_idx)].append(frac)
+
+    triplet_beats: set[tuple[str, int]] = set()
+    for key_hb, fracs in fracs_by_beat.items():
+        has_first_third = any(abs(f - (1.0 / 3.0)) <= 0.068 for f in fracs)
+        has_second_third = any(abs(f - (2.0 / 3.0)) <= 0.068 for f in fracs)
+        if not (has_first_third and has_second_third):
+            continue
+        t_err = sum(min(abs(f - 1.0 / 3.0), abs(f - 2.0 / 3.0)) for f in fracs) / len(fracs)
+        s_err = sum(min(abs(f - 0.25), abs(f - 0.50), abs(f - 0.75)) for f in fracs) / len(fracs)
+        if t_err <= 0.052 and t_err < 0.58 * max(s_err, 1e-4):
+            triplet_beats.add(key_hb)
+    return triplet_beats
 
 
 def _populate_hand_part(
@@ -438,11 +496,10 @@ def _populate_hand_part(
     is_treble: bool,
     simplicity_mode: str,
     pedal_intervals_ql: list[tuple[float, float]],
+    section_keys_by_measure: Optional[dict[int, key.Key]] = None,
 ) -> None:
-    """Populate a treble or bass Part directly by measure to avoid slow auto-quantize."""
+    """Populate a treble or bass Part by measure, supporting 2-voice polyphony, dynamics, and articulations."""
     measures: dict[int, stream.Measure] = {}
-    spans_by_measure: dict[int, list[tuple[float, float]]] = defaultdict(list)
-
     diatonic_map = _build_key_diatonic_map(key_obj)
 
     for m_idx in range(1, total_measures + 1):
@@ -452,90 +509,270 @@ def _populate_hand_part(
             m.insert(0.0, key.Key(key_obj.tonic, key_obj.mode))
             m.insert(0.0, meter.TimeSignature(ts_str))
             if is_treble:
-                # For compound meters mark dotted quarter tactus BPM, else quarter BPM
                 referent = 1.5 if ts_str in COMPOUND_METERS else 1.0
                 mm = tempo.MetronomeMark(number=round(average_bpm, 1), referent=referent)
                 m.insert(0.0, mm)
+        elif section_keys_by_measure and m_idx in section_keys_by_measure:
+            mod_k = section_keys_by_measure[m_idx]
+            m.insert(0.0, key.Key(mod_k.tonic, mod_k.mode))
         measures[m_idx] = m
 
-    # Separate grace notes and regular notes
     regular = [n for n in hand_notes if not n.get("is_grace", False)]
     graces = [n for n in hand_notes if n.get("is_grace", False)]
 
-    # Group simultaneous regular notes (identical snapped onset) into chords
-    # and resolve tiny same-voice overlaps cleanly to prevent crushed rests.
-    by_onset: dict[float, list[dict[str, Any]]] = defaultdict(list)
+    # Group notes by (snapped_onset, snapped_duration) so simultaneous notes with
+    # disparate durations (e.g. held melody + short accompaniment) can split into Voice 1 / Voice 2.
+    by_onset_all: dict[float, list[dict[str, Any]]] = defaultdict(list)
     for item in regular:
-        q_on = max(0.0, _snap_to_grid(float(item["onset_ql"]), grid_ql))
-        q_dur = _decompose_clean_duration(float(item["duration_ql"]), grid_ql)
-        # In simplified mode keep durations >= 0.5 ql where appropriate
+        q_on = max(0.0, float(item["onset_ql"]))
+        q_dur = max(0.125, float(item["duration_ql"]))
         if simplicity_mode == "simplified":
+            q_on = max(0.0, _snap_to_grid(q_on, grid_ql))
             q_dur = max(0.5, _snap_to_grid(q_dur, 0.5))
         entry = dict(item)
         entry["_q_on"] = round(q_on, 6)
         entry["_q_dur"] = round(q_dur, 6)
-        by_onset[entry["_q_on"]].append(entry)
+        by_onset_all[entry["_q_on"]].append(entry)
 
-    sorted_onsets = sorted(by_onset.keys())
+    chord_events: list[dict[str, Any]] = []
+    sorted_onsets = sorted(by_onset_all.keys())
     for idx, q_on in enumerate(sorted_onsets):
-        group = by_onset[q_on]
-        pitches = [int(g["midi"]) for g in group]
-        spell_overrides = {
-            int(g["midi"]): g["_spell_override"]
-            for g in group
-            if g.get("_spell_override") is not None
-        }
-        # Representative duration for the chord at q_on
-        raw_dur = max(g["_q_dur"] for g in group)
+        group = sorted(by_onset_all[q_on], key=lambda g: int(g["midi"]))
+        next_on = sorted_onsets[idx + 1] if idx + 1 < len(sorted_onsets) else float("inf")
+        min_d = min(g["_q_dur"] for g in group)
+        max_d = max(g["_q_dur"] for g in group)
 
-        # If next onset in the same hand is strictly inside raw_dur and gap would leave
-        # a single tiny grid step or overlap awkwardly, keep clean monophonic/chord flow
-        if idx + 1 < len(sorted_onsets):
-            next_on = sorted_onsets[idx + 1]
-            if next_on < q_on + raw_dur:
-                raw_dur = max(grid_ql, round(next_on - q_on, 6))
-            elif 0.0 < (next_on - (q_on + raw_dur)) <= grid_ql and grid_ql <= 0.25:
-                # Absorb 1/16 micro-gap to prevent noisy stutter rests
-                raw_dur = round(next_on - q_on, 6)
+        # Split simultaneous chord into 2 sub-groups ONLY when duration disparity crosses the next onset
+        if (
+            simplicity_mode != "simplified"
+            and len(group) >= 2
+            and max_d - min_d >= max(0.5, 2.0 * grid_ql) - 1e-4
+            and q_on + min_d - 1e-4 <= next_on < q_on + max_d - 1e-4
+        ):
+            mid_thresh = 0.5 * (min_d + max_d)
+            short_g = [g for g in group if g["_q_dur"] <= mid_thresh]
+            long_g = [g for g in group if g["_q_dur"] > mid_thresh]
+            subgroups = [sg for sg in (long_g, short_g) if sg]
+        else:
+            subgroups = [group]
 
-        # Split across barlines with ties if duration crosses a measure boundary
-        remaining = raw_dur
-        cursor_ql = q_on
-        segments: list[tuple[int, float, float]] = []
-        while remaining > 1e-6:
+        for sg in subgroups:
+            pitches = [int(g["midi"]) for g in sg]
+            spell_overrides = {
+                int(g["midi"]): g["_spell_override"]
+                for g in sg
+                if g.get("_spell_override") is not None
+            }
+            raw_dur = max(g["_q_dur"] for g in sg)
+            mean_vel = sum(float(g.get("velocity", 72) or 72) for g in sg) / len(sg)
+            is_staccato = all(bool(g.get("_is_staccato", False)) for g in sg)
+            chord_events.append(
+                {
+                    "q_on": q_on,
+                    "raw_dur": raw_dur,
+                    "pitches": pitches,
+                    "mean_pitch": sum(pitches) / len(pitches),
+                    "spell_overrides": spell_overrides,
+                    "velocity": mean_vel,
+                    "is_staccato": is_staccato,
+                }
+            )
+
+    # Slice events across barlines first, then decide per-measure 1-voice vs 2-voice layout
+    measure_segments: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for ev in chord_events:
+        remaining = float(ev["raw_dur"])
+        cursor_ql = float(ev["q_on"])
+        segs: list[tuple[int, float, float]] = []
+        while remaining > 1e-4:
             m_num = int(cursor_ql // bar_ql) + 1
             if m_num > total_measures:
                 break
             offset_in_m = round(cursor_ql - (m_num - 1) * bar_ql, 6)
             room_in_m = round(bar_ql - offset_in_m, 6)
             seg_dur = min(remaining, room_in_m)
-            # Snap segment duration to grid if possible to eliminate sub-1/32 fragments
-            if seg_dur < grid_ql - 1e-6:
+            if seg_dur < min(grid_ql, 1.0 / 3.0) - 1e-3:
                 break
-            segments.append((m_num, offset_in_m, round(seg_dur, 6)))
+            segs.append((m_num, offset_in_m, round(seg_dur, 6)))
             cursor_ql = round(cursor_ql + seg_dur, 6)
             remaining = round(remaining - seg_dur, 6)
 
-        for seg_idx, (m_num, offset_in_m, seg_dur) in enumerate(segments):
-            if len(segments) == 1:
+        for seg_idx, (m_num, offset_in_m, seg_dur) in enumerate(segs):
+            if len(segs) == 1:
                 t_type = None
             elif seg_idx == 0:
                 t_type = "start"
-            elif seg_idx == len(segments) - 1:
+            elif seg_idx == len(segs) - 1:
                 t_type = "stop"
             else:
                 t_type = "continue"
-
-            el = _make_note_or_chord(
-                pitches,
-                seg_dur,
-                tie_type=t_type,
-                key_obj=key_obj,
-                diatonic_map=diatonic_map,
-                spell_overrides=spell_overrides,
+            measure_segments[m_num].append(
+                {
+                    "offset": offset_in_m,
+                    "dur": seg_dur,
+                    "pitches": ev["pitches"],
+                    "mean_pitch": ev["mean_pitch"],
+                    "tie_type": t_type,
+                    "spell_overrides": ev["spell_overrides"],
+                    "velocity": ev["velocity"],
+                    "is_staccato": ev["is_staccato"] and len(segs) == 1,
+                }
             )
-            measures[m_num].insert(offset_in_m, el)
-            spans_by_measure[m_num].append((offset_in_m, offset_in_m + seg_dur))
+
+    def _clamp_and_insert_voice_stream(
+        target_stream: stream.Stream,
+        segs: list[dict[str, Any]],
+        stem_dir: Optional[str],
+        m_key_obj: key.Key,
+        m_diatonic_map: dict[int, tuple[str, int]],
+    ) -> list[tuple[float, float]]:
+        if not segs:
+            return []
+        ordered = sorted(segs, key=lambda x: (x["offset"], -x["mean_pitch"]))
+        # Merge any segments that land on the exact same offset within the same voice
+        deduped: list[dict[str, Any]] = []
+        for s in ordered:
+            if deduped and abs(s["offset"] - deduped[-1]["offset"]) <= 1e-4:
+                prev = deduped[-1]
+                prev["pitches"] = sorted(set(prev["pitches"] + s["pitches"]))
+                prev["mean_pitch"] = sum(prev["pitches"]) / len(prev["pitches"])
+                prev["dur"] = max(prev["dur"], s["dur"])
+                prev["spell_overrides"] = {**prev["spell_overrides"], **s["spell_overrides"]}
+            else:
+                deduped.append(dict(s))
+
+        spans: list[tuple[float, float]] = []
+        for i, s in enumerate(deduped):
+            off = float(s["offset"])
+            dur = float(s["dur"])
+            if i + 1 < len(deduped):
+                nxt_off = float(deduped[i + 1]["offset"])
+                if nxt_off < off + dur - 1e-4:
+                    dur = max(min(grid_ql, 1.0 / 3.0), round(nxt_off - off, 6))
+                elif 0.0 < (nxt_off - (off + dur)) <= grid_ql and grid_ql <= 0.25:
+                    dur = round(nxt_off - off, 6)
+            el = _make_note_or_chord(
+                s["pitches"],
+                dur,
+                tie_type=s["tie_type"],
+                key_obj=m_key_obj,
+                diatonic_map=m_diatonic_map,
+                spell_overrides=s["spell_overrides"],
+                stem_direction=stem_dir,
+                is_staccato=bool(s.get("is_staccato", False)),
+            )
+            target_stream.insert(_to_exact_ql(off), el)
+            spans.append((off, off + dur))
+        return spans
+
+    active_key_obj = key_obj
+    active_diatonic_map = diatonic_map
+    last_dynamic_mark: Optional[str] = None
+    last_dynamic_measure = -99
+
+    for m_idx in range(1, total_measures + 1):
+        if section_keys_by_measure and m_idx in section_keys_by_measure:
+            active_key_obj = section_keys_by_measure[m_idx]
+            active_diatonic_map = _build_key_diatonic_map(active_key_obj)
+
+        m_segs = sorted(
+            measure_segments.get(m_idx, []),
+            key=lambda x: (x["offset"], -x["dur"], -x["mean_pitch"]),
+        )
+        # Emit dynamic marking on treble staff when dynamic changes meaningfully
+        if is_treble and m_segs:
+            avg_v = sum(float(s["velocity"]) for s in m_segs) / len(m_segs)
+            dyn_mark = _velocity_to_dynamic_mark(avg_v)
+            if last_dynamic_mark is None or (
+                dyn_mark != last_dynamic_mark and (m_idx - last_dynamic_measure >= 2)
+            ):
+                first_off = min(float(s["offset"]) for s in m_segs)
+                measures[m_idx].insert(_to_exact_ql(first_off), dynamics.Dynamic(dyn_mark))
+                last_dynamic_mark = dyn_mark
+                last_dynamic_measure = m_idx
+
+        # Detect if this measure genuinely benefits from 2-voice polyphony:
+        # a held note (>= max(0.75, 2*grid_ql)) overlaps a distinct onset at >= 2 semitones distance
+        has_poly_overlap = False
+        if simplicity_mode != "simplified" and len(m_segs) >= 2:
+            for i, sa in enumerate(m_segs):
+                a_start = float(sa["offset"])
+                a_end = a_start + float(sa["dur"])
+                if float(sa["dur"]) < max(0.75, 2.0 * grid_ql) - 1e-4:
+                    continue
+                for j, sb in enumerate(m_segs):
+                    if i == j:
+                        continue
+                    b_start = float(sb["offset"])
+                    if (
+                        abs(b_start - a_start) <= 1e-4
+                        or (a_start + 1e-3 < b_start < a_end - max(grid_ql, 0.25) + 1e-3)
+                    ) and abs(float(sa["mean_pitch"]) - float(sb["mean_pitch"])) >= 2.0:
+                        has_poly_overlap = True
+                        break
+                if has_poly_overlap:
+                    break
+
+        if not has_poly_overlap:
+            spans = _clamp_and_insert_voice_stream(
+                measures[m_idx],
+                m_segs,
+                stem_dir=None,
+                m_key_obj=active_key_obj,
+                m_diatonic_map=active_diatonic_map,
+            )
+            _fill_measure_rests(measures[m_idx], bar_ql, spans)
+        else:
+            v1_segs: list[dict[str, Any]] = []
+            v2_segs: list[dict[str, Any]] = []
+            median_p = sorted(float(s["mean_pitch"]) for s in m_segs)[len(m_segs) // 2]
+            for s in m_segs:
+                off = float(s["offset"])
+                mp = float(s["mean_pitch"])
+                v1_busy = bool(v1_segs and float(v1_segs[-1]["offset"]) + float(v1_segs[-1]["dur"]) > off + 1e-3)
+                v2_busy = bool(v2_segs and float(v2_segs[-1]["offset"]) + float(v2_segs[-1]["dur"]) > off + 1e-3)
+                if v1_busy and not v2_busy:
+                    if mp > float(v1_segs[-1]["mean_pitch"]) + 1.0:
+                        moved = v1_segs.pop()
+                        v2_segs.append(moved)
+                        v1_segs.append(s)
+                    else:
+                        v2_segs.append(s)
+                elif v2_busy and not v1_busy:
+                    if mp < float(v2_segs[-1]["mean_pitch"]) - 1.0:
+                        moved = v2_segs.pop()
+                        v1_segs.append(moved)
+                        v2_segs.append(s)
+                    else:
+                        v1_segs.append(s)
+                else:
+                    if mp >= median_p:
+                        v1_segs.append(s)
+                    else:
+                        v2_segs.append(s)
+
+            if not v1_segs or not v2_segs:
+                spans = _clamp_and_insert_voice_stream(
+                    measures[m_idx],
+                    m_segs,
+                    stem_dir=None,
+                    m_key_obj=active_key_obj,
+                    m_diatonic_map=active_diatonic_map,
+                )
+                _fill_measure_rests(measures[m_idx], bar_ql, spans)
+            else:
+                v1 = stream.Voice(id="1")
+                v2 = stream.Voice(id="2")
+                spans1 = _clamp_and_insert_voice_stream(
+                    v1, v1_segs, stem_dir="up", m_key_obj=active_key_obj, m_diatonic_map=active_diatonic_map
+                )
+                spans2 = _clamp_and_insert_voice_stream(
+                    v2, v2_segs, stem_dir="down", m_key_obj=active_key_obj, m_diatonic_map=active_diatonic_map
+                )
+                _fill_measure_rests(v1, bar_ql, spans1)
+                _fill_measure_rests(v2, bar_ql, spans2)
+                measures[m_idx].insert(0.0, v1)
+                measures[m_idx].insert(0.0, v2)
 
     # Insert grace notes (zero rhythmic duration) in standard mode or if user kept them
     for g in graces:
@@ -580,9 +817,7 @@ def _populate_hand_part(
                 rel_expr.placement = "below"
                 measures[m_end].insert(round(e_q - (m_end - 1) * bar_ql, 6), rel_expr)
 
-    # Pad uncovered intervals in each measure with exact rests
     for m_idx in range(1, total_measures + 1):
-        _fill_measure_rests(measures[m_idx], bar_ql, spans_by_measure[m_idx])
         part.append(measures[m_idx])
 
     # Recompute accidentals consistently across measures against the resolved key signature
@@ -710,19 +945,50 @@ def build_musicxml_and_metadata(
     active_notes: list[dict[str, Any]] = []
     notes_metadata: list[dict[str, Any]] = []
 
+    pre_items: list[tuple[dict[str, Any], bool, float, float, float]] = []
+    triplet_inputs: list[tuple[str, float]] = []
     for item in notes:
         if item.get("deleted", False):
             continue
         is_grace = bool(item.get("is_grace", False))
         if is_grace and simplicity_mode == "simplified" and not item.get("keep_grace", False):
             continue
-
         t_on = float(item["t_on"])
         raw_t_sym_off = item.get("t_sym_off")
         t_off = float(item["t_off"] if raw_t_sym_off is None else raw_t_sym_off)
-        q_on = max(0.0, _snap_to_grid(float(sec_to_ql_fn(t_on)), grid_ql))
-        q_off_raw = float(sec_to_ql_fn(t_off))
-        dur_ql = 0.0 if is_grace else _decompose_clean_duration(max(grid_ql, q_off_raw - q_on), grid_ql)
+        q_on_raw = max(0.0, float(sec_to_ql_fn(t_on)) + float(item.get("onset_offset_ql") or 0.0))
+        pre_items.append((item, is_grace, t_on, t_off, q_on_raw))
+        if not is_grace:
+            triplet_inputs.append((str(item.get("hand") or "right"), q_on_raw))
+
+    triplet_beats = _detect_triplet_beats(triplet_inputs, time_signature, simplicity_mode)
+
+    for item, is_grace, t_on, t_off, q_on_raw in pre_items:
+        hand_str = str(item.get("hand") or "right")
+        b_idx = int(math.floor(q_on_raw + 1e-6))
+        local_grid = (1.0 / 3.0) if (not is_grace and (hand_str, b_idx) in triplet_beats) else grid_ql
+        q_on = max(0.0, _snap_to_grid(q_on_raw, local_grid))
+        q_off_raw = float(sec_to_ql_fn(t_off)) + float(item.get("onset_offset_ql") or 0.0)
+        override_dur = item.get("override_duration_ql")
+        if is_grace:
+            dur_ql = 0.0
+        elif isinstance(override_dur, (int, float)) and float(override_dur) > 0.0:
+            dur_ql = _decompose_clean_duration(float(override_dur), min(local_grid, grid_ql))
+        else:
+            dur_ql = _decompose_clean_duration(max(local_grid, q_off_raw - q_on), local_grid)
+
+        in_pedal = any(
+            float(ped["start_sec"]) - 0.03 <= t_on <= float(ped["end_sec"]) + 0.02
+            for ped in pedal_intervals
+        )
+        phys_dur = max(0.0, t_off - t_on)
+        is_staccato = (
+            simplicity_mode == "standard"
+            and not is_grace
+            and not in_pedal
+            and dur_ql <= 0.5
+            and 0.015 <= phys_dur <= 0.125
+        )
 
         midi_val = max(21, min(108, int(item["midi"])))
         pitch_name = music21.pitch.Pitch(midi_val).nameWithOctave.replace("-", "b")
@@ -739,6 +1005,7 @@ def build_musicxml_and_metadata(
         enriched["duration_ql"] = round(dur_ql, 6)
         enriched["measure"] = m_num
         enriched["beat"] = beat_in_m
+        enriched["_is_staccato"] = is_staccato
         active_notes.append(enriched)
 
         notes_metadata.append(
@@ -750,7 +1017,7 @@ def build_musicxml_and_metadata(
                 "beat": beat_in_m,
                 "onset_sec": round(t_on, 4),
                 "duration_ql": round(dur_ql, 4),
-                "hand": item.get("hand") or "right",
+                "hand": hand_str,
                 "confidence": round(0.9 if item.get("p_conf") is None else float(item.get("p_conf")), 4),
                 "needs_review": bool(item.get("needs_review", False)),
                 "is_grace": is_grace,
@@ -809,13 +1076,25 @@ def build_musicxml_and_metadata(
             bar_ql,
         )
 
-    spellings = _compute_contextual_spellings(
-        active_notes,
-        key_obj,
-        diatonic_map,
-        bar_ql,
-        grid_ql,
+    spell_cache_key = (
+        resolved_key,
+        round(bar_ql, 4),
+        round(grid_ql, 4),
+        tuple((str(n["id"]), int(n["midi"]), round(float(n["onset_ql"]), 4)) for n in active_notes),
     )
+    spellings = _SPELLING_CACHE.get(spell_cache_key)
+    if spellings is None:
+        spellings = _compute_contextual_spellings(
+            active_notes,
+            key_obj,
+            diatonic_map,
+            bar_ql,
+            grid_ql,
+        )
+        if len(_SPELLING_CACHE) >= 64:
+            _SPELLING_CACHE.pop(next(iter(_SPELLING_CACHE)))
+        _SPELLING_CACHE[spell_cache_key] = spellings
+
     for enr, meta in zip(active_notes, notes_metadata):
         sp = spellings.get(str(enr["id"]))
         enr["_spell_override"] = sp
@@ -832,6 +1111,29 @@ def build_musicxml_and_metadata(
         [n["onset_ql"] + max(n["duration_ql"], grid_ql) for n in active_notes] or [bar_ql]
     )
     total_measures = max(1, int(math.ceil(max_end_ql / bar_ql)))
+
+    # Optional mid-piece key modulation detection when override_key is not locked
+    section_keys_by_measure: dict[int, key.Key] = {}
+    if not (override_key and override_key.strip()) and total_measures >= 12:
+        curr_k_name = resolved_key
+        curr_pcs = set(_build_key_diatonic_map(key_obj).keys())
+        m_cursor = 5
+        while m_cursor <= total_measures - 5:
+            win_notes = [n for n in active_notes if m_cursor <= int(n["measure"]) < m_cursor + 6]
+            if len(win_notes) >= 16:
+                cand_k_name = estimate_key_signature(win_notes)
+                if cand_k_name != curr_k_name:
+                    cand_k_obj = parse_key_string(cand_k_name)
+                    cand_pcs = set(_build_key_diatonic_map(cand_k_obj).keys())
+                    curr_fit = sum(1 for n in win_notes if (int(n["midi"]) % 12) in curr_pcs) / len(win_notes)
+                    cand_fit = sum(1 for n in win_notes if (int(n["midi"]) % 12) in cand_pcs) / len(win_notes)
+                    if cand_fit - curr_fit >= 0.16:
+                        section_keys_by_measure[m_cursor] = cand_k_obj
+                        curr_k_name = cand_k_name
+                        curr_pcs = cand_pcs
+                        m_cursor += 6
+                        continue
+            m_cursor += 2
 
     score = stream.Score()
     score.metadata = music21.metadata.Metadata(title=title)
@@ -857,6 +1159,7 @@ def build_musicxml_and_metadata(
         is_treble=True,
         simplicity_mode=simplicity_mode,
         pedal_intervals_ql=pedal_intervals_ql,
+        section_keys_by_measure=section_keys_by_measure,
     )
     _populate_hand_part(
         part=lh_part,
@@ -871,6 +1174,7 @@ def build_musicxml_and_metadata(
         is_treble=False,
         simplicity_mode=simplicity_mode,
         pedal_intervals_ql=pedal_intervals_ql,
+        section_keys_by_measure=section_keys_by_measure,
     )
 
     score.insert(0.0, rh_part)

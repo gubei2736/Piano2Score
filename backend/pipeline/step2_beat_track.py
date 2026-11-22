@@ -365,6 +365,45 @@ def _purity_phase_contrast(seq: np.ndarray, period: int) -> tuple[float, int]:
     return float(combined), best_r
 
 
+def _build_phase_realigned_downbeats(
+    beats: list[float],
+    salience: np.ndarray,
+    period: int,
+    initial_phase: int,
+    note_onsets: list[float],
+) -> list[float]:
+    """Track downbeats with phase reset after long rubato rests / fermatas."""
+    n_b = len(beats)
+    if n_b == 0:
+        return []
+    dts = np.diff(np.asarray(beats, dtype=np.float64))
+    med_dt = float(np.median(dts)) if dts.size > 0 else 0.6
+
+    # Identify beat indices immediately following a long silence (>= 2.1 beats)
+    reset_beats: set[int] = set()
+    if len(note_onsets) >= 4:
+        sorted_on = sorted(float(x) for x in note_onsets)
+        for i in range(len(sorted_on) - 1):
+            gap = sorted_on[i + 1] - sorted_on[i]
+            if gap >= max(1.1, 2.1 * med_dt):
+                resume_t = sorted_on[i + 1]
+                k_near = min(range(n_b), key=lambda k: abs(beats[k] - resume_t))
+                if abs(beats[k_near] - resume_t) <= 0.35 * med_dt:
+                    reset_beats.add(k_near)
+
+    curr_phase = initial_phase % period
+    aligned: list[float] = []
+    for k in range(n_b):
+        if k in reset_beats and k >= period and salience.size == n_b:
+            left_sal = float(salience[k - 1]) if k > 0 else 0.0
+            right_sal = float(salience[k + 1]) if k + 1 < n_b else 0.0
+            if float(salience[k]) >= 0.55 and float(salience[k]) >= max(left_sal, right_sal) + 0.16:
+                curr_phase = k % period
+        if (k % period) == curr_phase:
+            aligned.append(beats[k])
+    return aligned or [beats[i] for i in range(initial_phase, n_b, period)]
+
+
 def _infer_meter_and_downbeats(
     beats: list[float],
     downbeats: list[float],
@@ -439,7 +478,13 @@ def _infer_meter_and_downbeats(
 
     phase = period_phases.get(best_p, 0)
     # Respect earliest Beat This downbeat ONLY when close to predicted phase-0 to keep pickup accuracy
-    aligned_dbs = [beats[i] for i in range(phase, n_b, best_p)]
+    aligned_dbs = _build_phase_realigned_downbeats(
+        beats=beats,
+        salience=salience,
+        period=best_p,
+        initial_phase=phase,
+        note_onsets=note_onsets,
+    )
     return ts, True, aligned_dbs
 
 
@@ -469,6 +514,7 @@ def build_time_map(
     beats: list[float],
     time_signature: str,
     downbeats: Optional[list[float]] = None,
+    downbeat_offset: int = 0,
 ) -> tuple[list[dict[str, Any]], float]:
     """Construct monotonic time_map anchor points and compute tactus average_bpm."""
     clean_beats: list[float] = []
@@ -498,11 +544,13 @@ def build_time_map(
     else:
         anchor_beats = clean_beats
 
+    phase_shift = int(downbeat_offset) % max(1, beats_per_bar)
     time_map: list[dict[str, Any]] = []
     for k, sec in enumerate(anchor_beats):
-        q_k = round(k * dq, 6)
-        m_num = 1 + (k // beats_per_bar)
-        b_num = 1 + (k % beats_per_bar)
+        k_shifted = k + phase_shift
+        q_k = round(k_shifted * dq, 6)
+        m_num = 1 + (k_shifted // beats_per_bar)
+        b_num = 1 + (k_shifted % beats_per_bar)
         time_map.append(
             {
                 "sec": round(sec, 4),
