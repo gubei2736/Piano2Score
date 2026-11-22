@@ -180,6 +180,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             drawCredits: false,
             drawingParameters: "default",
           });
+          const rules = osmdRef.current.EngravingRules as unknown as Record<string, unknown> | undefined;
+          if (rules && "ResetRedundantCautionaryAccidentals" in rules) {
+            rules.ResetRedundantCautionaryAccidentals = true;
+          }
           loadedXmlRef.current = "";
         }
 

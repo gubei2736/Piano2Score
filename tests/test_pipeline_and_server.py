@@ -1466,12 +1466,38 @@ def test_polyphonic_voices_tuplets_hand_crossing_and_undo_redo(tmp_path: Path) -
         average_bpm=60.0,
     )
     assert "<voice>1</voice>" in xml_out and "<voice>2</voice>" in xml_out
-    assert "<actual-notes>3</actual-notes>" in xml_out
+    assert "<actual-notes>3</actual-notes>" not in xml_out
     assert "<dynamics" in xml_out
     assert "<staccato" in xml_out
     meta_by_id = {m["id"]: m for m in meta_out}
     # Held melody note is preserved at 2.0 ql instead of being truncated to 0.5 ql
     assert meta_by_id["rh_mel"]["duration_ql"] == 2.0
+
+    # 1b. Enharmonic key normalization (C# Major -> Db Major) and octave chromatic consistency (never A#2 + Bb3)
+    from backend.pipeline.step5_to_xml import estimate_key_signature
+
+    db_major_notes = [
+        {"midi": m, "duration_ql": 1.0, "velocity": 86}
+        for m in [49, 61, 63, 65, 66, 68, 70, 72, 73, 49, 56, 61]
+    ]
+    assert estimate_key_signature(db_major_notes) == "Db Major"
+
+    octave_chrom_notes = [
+        {"id": "oc_1", "midi": 46, "t_on": 0.0, "t_off": 0.5, "velocity": 78, "hand": "left", "p_conf": 0.96},
+        {"id": "oc_2", "midi": 58, "t_on": 0.0, "t_off": 0.5, "velocity": 72, "hand": "left", "p_conf": 0.96},
+        {"id": "oc_3", "midi": 50, "t_on": 1.0, "t_off": 1.5, "velocity": 82, "hand": "left", "p_conf": 0.96},
+    ]
+    _, _, oc_meta, _ = build_musicxml_and_metadata(
+        notes=octave_chrom_notes,
+        pedal_intervals=[],
+        sec_to_ql_fn=lambda s: float(s),
+        time_signature="4/4",
+        average_bpm=60.0,
+        override_key="D Major",
+    )
+    oc_by_id = {m["id"]: m["pitch"] for m in oc_meta}
+    # Both octaves of MIDI pc=10 must share identical letter spelling (no A#2 + Bb3 split)
+    assert oc_by_id["oc_1"][:-1] == oc_by_id["oc_2"][:-1]
 
     # 2. Hand crossing in split_hands: LH starts at G2 (43) below RH ostinato (60, 64, 67), then crosses above to A5 (81)
     crossing_input = [

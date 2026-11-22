@@ -158,6 +158,7 @@ export function App(): React.ReactElement {
   const playheadSecRef = useRef<number>(0);
   const lastSynthSecRef = useRef<number>(-0.02);
   const playedNotesRef = useRef<Set<string>>(new Set());
+  const heldAuditionMidiRef = useRef<Set<number>>(new Set());
   const rafRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -450,10 +451,12 @@ export function App(): React.ReactElement {
 
     const promise = new Promise<Tone.Sampler>((resolve) => {
       let settled = false;
-      const done = (instance: Tone.Sampler) => {
+      const done = (instance: Tone.Sampler, markLoaded: boolean) => {
+        if (markLoaded) {
+          samplerLoadedRef.current = true;
+        }
         if (settled) return;
         settled = true;
-        samplerLoadedRef.current = true;
         resolve(instance);
       };
 
@@ -463,20 +466,17 @@ export function App(): React.ReactElement {
         baseUrl: "./piano/",
         release: 0.68,
         attack: 0,
-        onload: () => done(sampler),
+        onload: () => done(sampler, true),
         onerror: (err) => {
           console.warn("Salamander piano sample decode warning:", err);
-          if (!settled) {
-            settled = true;
-            resolve(sampler);
-          }
+          done(sampler, false);
         },
       }).connect(bus);
       sampler.volume.value = -2;
       samplerRef.current = sampler;
 
-      // Failsafe so slow decode never permanently hangs awaiting UI
-      window.setTimeout(() => done(sampler), 4000);
+      // Failsafe so slow decode never permanently hangs awaiting UI (without falsely claiming buffers are loaded)
+      window.setTimeout(() => done(sampler, Boolean(sampler.loaded)), 4000);
     });
 
     samplerInitPromiseRef.current = promise;
@@ -504,18 +504,85 @@ export function App(): React.ReactElement {
     return playheadSecRef.current;
   }, [activeTrack?.audioBlobUrl]);
 
+  const ensureFallbackSynth = useCallback((): Tone.PolySynth => {
+    if (fallbackSynthRef.current) {
+      return fallbackSynthRef.current;
+    }
+    const bus = ensureScoreAudioBus();
+    const synth = new Tone.PolySynth({
+      voice: Tone.Synth,
+      maxPolyphony: 48,
+      options: {
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.008, decay: 0.35, sustain: 0.25, release: 0.65 },
+      },
+    }).connect(bus);
+    synth.volume.value = -7;
+    fallbackSynthRef.current = synth;
+    return synth;
+  }, [ensureScoreAudioBus]);
+
   const handleAuditionMidi = useCallback(
     (midi: number, durSec = 0.5) => {
       void ensureToneReady().then(() => {
         const noteName = Tone.Frequency(midi, "midi").toNote();
-        const activeVoice = samplerLoadedRef.current ? samplerRef.current : fallbackSynthRef.current;
-        if (activeVoice) {
-          activeVoice.triggerAttackRelease(noteName, durSec, Tone.now(), 0.78);
+        const samplerReady = Boolean(samplerRef.current && samplerRef.current.loaded);
+        try {
+          if (samplerReady && samplerRef.current) {
+            samplerRef.current.triggerAttackRelease(noteName, durSec, Tone.now(), 0.78);
+          } else {
+            const synth = ensureFallbackSynth();
+            synth.triggerAttackRelease(Tone.Frequency(midi, "midi").toFrequency(), durSec, Tone.now(), 0.78);
+          }
+        } catch {
+          // ignore transient voice limits
         }
       });
     },
-    [ensureToneReady]
+    [ensureToneReady, ensureFallbackSynth]
   );
+
+  const handleAuditionNoteStart = useCallback(
+    (midi: number, velocity = 0.8) => {
+      heldAuditionMidiRef.current.add(midi);
+      const fireAttack = () => {
+        if (!heldAuditionMidiRef.current.has(midi)) return;
+        const noteName = Tone.Frequency(midi, "midi").toNote();
+        const samplerReady = Boolean(samplerRef.current && samplerRef.current.loaded);
+        try {
+          if (samplerReady && samplerRef.current) {
+            samplerRef.current.triggerAttack(noteName, Tone.now(), velocity);
+          } else {
+            const synth = ensureFallbackSynth();
+            synth.triggerAttack(Tone.Frequency(midi, "midi").toFrequency(), Tone.now(), velocity);
+          }
+        } catch {
+          // ignore transient voice limits
+        }
+      };
+
+      if (Tone.getContext().state === "running" && (samplerRef.current?.loaded || fallbackSynthRef.current)) {
+        fireAttack();
+      } else {
+        void ensureToneReady().then(fireAttack);
+      }
+    },
+    [ensureToneReady, ensureFallbackSynth]
+  );
+
+  const handleAuditionNoteStop = useCallback((midi: number) => {
+    heldAuditionMidiRef.current.delete(midi);
+    const noteName = Tone.Frequency(midi, "midi").toNote();
+    const freq = Tone.Frequency(midi, "midi").toFrequency();
+    try {
+      if (samplerRef.current && samplerRef.current.loaded) {
+        samplerRef.current.triggerRelease(noteName, Tone.now());
+      }
+      fallbackSynthRef.current?.triggerRelease(freq, Tone.now());
+    } catch {
+      // ignore release race
+    }
+  }, []);
 
   // Trigger open-source Salamander Grand Piano samples between [prevSec, nextSec]
   const triggerScoreAudioWindow = useCallback(
@@ -530,21 +597,8 @@ export function App(): React.ReactElement {
         void Tone.start().catch(() => {});
       }
 
-      const samplerReady = samplerRef.current && samplerLoadedRef.current;
-      let fallbackSynth = fallbackSynthRef.current;
-      if (!samplerReady && !fallbackSynth) {
-        const bus = ensureScoreAudioBus();
-        fallbackSynth = new Tone.PolySynth({
-          voice: Tone.Synth,
-          maxPolyphony: 48,
-          options: {
-            oscillator: { type: "triangle" },
-            envelope: { attack: 0.008, decay: 0.35, sustain: 0.25, release: 0.65 },
-          },
-        }).connect(bus);
-        fallbackSynth.volume.value = -7;
-        fallbackSynthRef.current = fallbackSynth;
-      }
+      const samplerReady = Boolean(samplerRef.current && samplerRef.current.loaded);
+      const fallbackSynth = samplerReady ? fallbackSynthRef.current : ensureFallbackSynth();
 
       const baseBpm = Math.max(20, activeResult.base_bpm || activeResult.average_bpm || 80);
       const secPerQl = 60.0 / (baseBpm * effectivePlaybackRate);
@@ -572,7 +626,7 @@ export function App(): React.ReactElement {
         }
       }
     },
-    [activeResult, channel, effectivePlaybackRate, ensureSamplerInstance, ensureScoreAudioBus, sustainedAudioDurationMap]
+    [activeResult, channel, effectivePlaybackRate, ensureSamplerInstance, ensureFallbackSynth, sustainedAudioDurationMap]
   );
 
   // Unified 60fps playback loop: polls WaveSurfer for real audio OR advances clock in demo mode
@@ -686,7 +740,34 @@ export function App(): React.ReactElement {
     }
 
     isPlayingRef.current = true;
-    lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
+    playedNotesRef.current.clear();
+
+    const ws = wsRef.current;
+    let startSec = playheadSecRef.current;
+    if (activeTrack?.audioBlobUrl && ws) {
+      const wsDur = ws.getDuration();
+      const wsCurr = ws.getCurrentTime();
+      if (Number.isFinite(wsDur) && wsDur > 0.1 && wsCurr >= wsDur - 0.15) {
+        ws.setTime(0);
+        startSec = 0;
+        playheadSecRef.current = 0;
+        setCurrentSec(0);
+      } else if (Number.isFinite(wsCurr)) {
+        startSec = wsCurr;
+        playheadSecRef.current = wsCurr;
+      }
+      ws.setMuted(channel === "score_only");
+      ws.setPlaybackRate(effectivePlaybackRate);
+      if (!ws.isPlaying()) {
+        ws.play().catch(() => {});
+      }
+    } else if (startSec >= effectiveDurationSec - 0.15) {
+      startSec = 0;
+      playheadSecRef.current = 0;
+      setCurrentSec(0);
+    }
+
+    lastSynthSecRef.current = Math.max(-0.02, startSec - 0.015);
     if (channel !== "audio_only") {
       void ensureToneReady();
     }
@@ -1287,6 +1368,8 @@ export function App(): React.ReactElement {
         notes_metadata: updatedNotes,
         revision: (activeResult.revision ?? 1) + 1,
       };
+      playedNotesRef.current.clear();
+      lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
       setTracks((prev) => ({
         ...prev,
         [activeTrack.id]: {
@@ -1349,6 +1432,8 @@ export function App(): React.ReactElement {
         ...data,
       };
       const syncedPatches = data.patches_by_id ?? nextPatches;
+      playedNotesRef.current.clear();
+      lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
       setTracks((prev) => ({
         ...prev,
         [activeTrack.id]: {
@@ -1404,6 +1489,8 @@ export function App(): React.ReactElement {
           ...data,
         };
         const syncedPatches = data.patches_by_id ?? {};
+        playedNotesRef.current.clear();
+        lastSynthSecRef.current = Math.max(-0.02, playheadSecRef.current - 0.015);
         setTracks((prev) => ({
           ...prev,
           [activeTrack.id]: {
@@ -1896,6 +1983,8 @@ export function App(): React.ReactElement {
                     onApplyPatch={(patch, msg) => applyRequantize({ note_patches: [patch] }, msg)}
                     onSeekSec={handleSeekSec}
                     onAuditionMidi={handleAuditionMidi}
+                    onAuditionNoteStart={handleAuditionNoteStart}
+                    onAuditionNoteStop={handleAuditionNoteStop}
                     getLivePlaybackSec={getLivePlaybackSec}
                     currentSec={currentSec}
                     toastMessage={toastMessage}

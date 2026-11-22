@@ -35,6 +35,8 @@ interface MidiWaterfallCanvasProps {
   onApplyPatch: (patch: NotePatch, toastMsg?: string) => void;
   onSeekSec: (sec: number) => void;
   onAuditionMidi: (midi: number, durationSec?: number) => void;
+  onAuditionNoteStart?: (midi: number, velocity?: number) => void;
+  onAuditionNoteStop?: (midi: number) => void;
   getLivePlaybackSec: () => number;
   currentSec: number;
   toastMessage: string | null;
@@ -134,6 +136,8 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
   onApplyPatch,
   onSeekSec,
   onAuditionMidi,
+  onAuditionNoteStart,
+  onAuditionNoteStop,
   getLivePlaybackSec,
   currentSec,
   toastMessage,
@@ -143,6 +147,10 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pressedAuditionRef = useRef<Map<number, number>>(new Map());
+  const heldAuditionKeysRef = useRef<Set<number>>(new Set());
+  const mouseHeldMidiRef = useRef<number | null>(null);
+  const mousePointerIdRef = useRef<number | null>(null);
+  const suppressNextClickRef = useRef<boolean>(false);
   const recordingActiveKeysRef = useRef<Map<number, { onsetSec: number; velocity: number }>>(
     new Map()
   );
@@ -204,13 +212,60 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     [timeMap, editHand]
   );
 
+  const startHeldKey = useCallback(
+    (midi: number, velocity = 0.8) => {
+      if (heldAuditionKeysRef.current.has(midi)) return;
+      heldAuditionKeysRef.current.add(midi);
+      setAuditionVersion((v) => v + 1);
+      if (onAuditionNoteStart) {
+        onAuditionNoteStart(midi, velocity);
+      } else {
+        onAuditionMidi(midi, 1.8);
+      }
+    },
+    [onAuditionNoteStart, onAuditionMidi]
+  );
+
+  const stopHeldKey = useCallback(
+    (midi: number) => {
+      if (!heldAuditionKeysRef.current.has(midi)) return;
+      heldAuditionKeysRef.current.delete(midi);
+      setAuditionVersion((v) => v + 1);
+      onAuditionNoteStop?.(midi);
+    },
+    [onAuditionNoteStop]
+  );
+
+  // Release any held mouse/MIDI keys on window blur or unmount to prevent stuck notes
+  useEffect(() => {
+    const releaseAllHeld = () => {
+      if (mouseHeldMidiRef.current !== null) {
+        const m = mouseHeldMidiRef.current;
+        mouseHeldMidiRef.current = null;
+        mousePointerIdRef.current = null;
+        stopHeldKey(m);
+      }
+      if (heldAuditionKeysRef.current.size > 0) {
+        const active = Array.from(heldAuditionKeysRef.current);
+        heldAuditionKeysRef.current.clear();
+        for (const m of active) {
+          onAuditionNoteStop?.(m);
+        }
+        setAuditionVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener("blur", releaseAllHeld);
+    return () => {
+      window.removeEventListener("blur", releaseAllHeld);
+      releaseAllHeld();
+    };
+  }, [stopHeldKey, onAuditionNoteStop]);
+
   // Web MIDI API integration
   const { activeDevice } = useWebMidi({
     onNoteOn: ({ midi, velocity }) => {
-      // 试听与琴键发光（任何模式下均响应）
-      onAuditionMidi(midi);
-      pressedAuditionRef.current.set(midi, performance.now() + 350);
-      setAuditionVersion((v) => v + 1);
+      // 试听与琴键持续发光（任何模式下均响应，松键后释放）
+      startHeldKey(midi, Math.max(0.25, Math.min(1, velocity / 127)));
 
       // 规则 1：只有进入编辑模式才能用 MIDI 键盘插入音符！
       if (!isEditMode) return;
@@ -223,6 +278,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
       }
     },
     onNoteOff: ({ midi }) => {
+      stopHeldKey(midi);
       // 规则 1：只有进入编辑模式才处理录入结束
       if (!isEditMode) return;
       if (isPlaying && recordingActiveKeysRef.current.has(midi)) {
@@ -376,6 +432,9 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         } else {
           pressedAuditionRef.current.delete(midi);
         }
+      });
+      heldAuditionKeysRef.current.forEach((midi) => {
+        activeKeyColors.set(midi, isEditMode ? "#8B5CF6" : "#34A87E");
       });
 
       const nextHitBoxes: Array<{
@@ -535,7 +594,7 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     const renderTick = () => {
       const nowSec = isPlaying ? getLivePlaybackSec() : currentSec;
       drawFrame(nowSec);
-      if (isPlaying || pressedAuditionRef.current.size > 0) {
+      if (isPlaying || pressedAuditionRef.current.size > 0 || heldAuditionKeysRef.current.size > 0) {
         rafId = requestAnimationFrame(renderTick);
       }
     };
@@ -545,8 +604,121 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     };
   }, [isPlaying, currentSec, getLivePlaybackSec, drawFrame, auditionVersion]);
 
+  const hitTestBottomPianoKey = (cx: number, cy: number) => {
+    const { width, height } = canvasSize;
+    const keyHeight = Math.min(134, Math.max(92, Math.round(height * 0.21)));
+    const fallHeight = Math.max(120, height - keyHeight);
+    if (cy < fallHeight) return null;
+    const keys = buildPianoKeysLayout(width);
+    const blackHeight = Math.round(keyHeight * 0.62);
+    const blackHit = keys.find(
+      (k) =>
+        k.isBlack &&
+        cx >= k.x &&
+        cx <= k.x + k.w &&
+        cy >= fallHeight &&
+        cy <= fallHeight + blackHeight
+    );
+    if (blackHit) return blackHit;
+    return keys.find((k) => !k.isBlack && cx >= k.x && cx <= k.x + k.w) || null;
+  };
+
+  const releaseMouseHeldKey = useCallback(() => {
+    const prevMidi = mouseHeldMidiRef.current;
+    if (prevMidi === null) return;
+    mouseHeldMidiRef.current = null;
+    mousePointerIdRef.current = null;
+    stopHeldKey(prevMidi);
+    if (isEditMode && isPlaying && recordingActiveKeysRef.current.has(prevMidi)) {
+      const rec = recordingActiveKeysRef.current.get(prevMidi)!;
+      recordingActiveKeysRef.current.delete(prevMidi);
+      const endSec = getLivePlaybackSec();
+      const durationSec = Math.max(0.08, endSec - rec.onsetSec);
+      insertNoteAt(prevMidi, rec.onsetSec, durationSec, rec.velocity);
+    }
+  }, [stopHeldKey, isEditMode, isPlaying, getLivePlaybackSec, insertNoteAt]);
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const hitKey = hitTestBottomPianoKey(cx, cy);
+    if (!hitKey) return;
+
+    e.stopPropagation();
+    suppressNextClickRef.current = true;
+    mousePointerIdRef.current = e.pointerId;
+    mouseHeldMidiRef.current = hitKey.midi;
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic pointer events without active pointerId
+    }
+    startHeldKey(hitKey.midi, 0.82);
+
+    if (isEditMode && isPlaying) {
+      const nowSec = getLivePlaybackSec();
+      recordingActiveKeysRef.current.set(hitKey.midi, { onsetSec: nowSec, velocity: 85 });
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mouseHeldMidiRef.current === null) return;
+    if (mousePointerIdRef.current !== null && e.pointerId !== mousePointerIdRef.current) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const hitKey = hitTestBottomPianoKey(cx, cy);
+    if (!hitKey) {
+      releaseMouseHeldKey();
+      return;
+    }
+    if (hitKey.midi !== mouseHeldMidiRef.current) {
+      const prevMidi = mouseHeldMidiRef.current;
+      stopHeldKey(prevMidi);
+      if (isEditMode && isPlaying && recordingActiveKeysRef.current.has(prevMidi)) {
+        const rec = recordingActiveKeysRef.current.get(prevMidi)!;
+        recordingActiveKeysRef.current.delete(prevMidi);
+        const endSec = getLivePlaybackSec();
+        insertNoteAt(prevMidi, rec.onsetSec, Math.max(0.08, endSec - rec.onsetSec), rec.velocity);
+      }
+      mouseHeldMidiRef.current = hitKey.midi;
+      startHeldKey(hitKey.midi, 0.82);
+      if (isEditMode && isPlaying) {
+        recordingActiveKeysRef.current.set(hitKey.midi, {
+          onsetSec: getLivePlaybackSec(),
+          velocity: 85,
+        });
+      }
+    }
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mouseHeldMidiRef.current === null) return;
+    const canvas = canvasRef.current;
+    if (canvas && mousePointerIdRef.current !== null) {
+      try {
+        if (canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    releaseMouseHeldKey();
+  };
+
   // Handle canvas click with Mode Guard
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -556,26 +728,8 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
     const keyHeight = Math.min(134, Math.max(92, Math.round(height * 0.21)));
     const fallHeight = Math.max(120, height - keyHeight);
 
-    // 1. Check bottom piano keys click -> interactive audition
+    // 1. Bottom piano keys are handled via press-and-hold pointer events
     if (cy >= fallHeight) {
-      const keys = buildPianoKeysLayout(width);
-      const blackHeight = Math.round(keyHeight * 0.62);
-      let clickedKey = keys.find(
-        (k) =>
-          k.isBlack &&
-          cx >= k.x &&
-          cx <= k.x + k.w &&
-          cy >= fallHeight &&
-          cy <= fallHeight + blackHeight
-      );
-      if (!clickedKey) {
-        clickedKey = keys.find((k) => !k.isBlack && cx >= k.x && cx <= k.x + k.w);
-      }
-      if (clickedKey) {
-        pressedAuditionRef.current.set(clickedKey.midi, performance.now() + 260);
-        setAuditionVersion((v) => v + 1);
-        onAuditionMidi(clickedKey.midi, 0.55);
-      }
       return;
     }
 
@@ -853,6 +1007,10 @@ export const MidiWaterfallCanvas: React.FC<MidiWaterfallCanvasProps> = ({
         <canvas
           ref={canvasRef}
           data-testid="midi-waterfall-canvas"
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
           onClick={(e) => {
             e.stopPropagation();
             handleCanvasClick(e);
