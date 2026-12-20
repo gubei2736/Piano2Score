@@ -35,3 +35,7 @@ jobs/
 Thumbs.db
 .vscode/
 .env
+
+# Local planning notes & scratch assets (do not upload to GitHub)
+Piano2Score plan.md
+图标.png
