@@ -15,9 +15,69 @@ export interface FileFilter {
   extensions: string[];
 }
 
+export interface RuntimeSettingsPayload {
+  runtimeDir: string;
+  computeMode: "cuda" | "cpu";
+  useChinaMirror: boolean;
+  proxyUrl: string;
+}
+
+export interface RuntimeStatusPayload {
+  ready: boolean;
+  isBundled: boolean;
+  isInstalling: boolean;
+  missing: string[];
+  settings: RuntimeSettingsPayload;
+  resolvedPaths: {
+    runtimeDir: string;
+    pythonExe: string;
+    runtimeRoot: string | null;
+    modelsDir: string;
+    binDir: string;
+  };
+}
+
+export interface RuntimeInstallProgressPayload {
+  stage: string;
+  percent: number;
+  message: string;
+  logLine?: string;
+  done?: boolean;
+  error?: string;
+}
+
 contextBridge.exposeInMainWorld("piano2score", {
   getBackendConfig: (): Promise<BackendConfigPayload> =>
     ipcRenderer.invoke("p2s:get-backend-config"),
+
+  getRuntimeStatus: (): Promise<RuntimeStatusPayload> =>
+    ipcRenderer.invoke("p2s:get-runtime-status"),
+
+  selectRuntimeDir: (defaultDir?: string): Promise<string | null> =>
+    ipcRenderer.invoke("p2s:select-runtime-dir", defaultDir),
+
+  saveRuntimeSettings: (
+    settings: Partial<RuntimeSettingsPayload>
+  ): Promise<{ status: RuntimeStatusPayload; backendConfig: BackendConfigPayload | null }> =>
+    ipcRenderer.invoke("p2s:save-runtime-settings", settings),
+
+  installRuntime: (
+    settings: Partial<RuntimeSettingsPayload>
+  ): Promise<{ status: RuntimeStatusPayload; backendConfig: BackendConfigPayload | null }> =>
+    ipcRenderer.invoke("p2s:install-runtime", settings),
+
+  cancelRuntimeInstall: (): Promise<boolean> =>
+    ipcRenderer.invoke("p2s:cancel-runtime-install"),
+
+  onRuntimeInstallProgress: (cb: (evt: RuntimeInstallProgressPayload) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: RuntimeInstallProgressPayload) => {
+      cb(payload);
+    };
+    ipcRenderer.on("p2s:runtime-progress", handler);
+    return () => {
+      ipcRenderer.removeListener("p2s:runtime-progress", handler);
+    };
+  },
 
   selectAudioFile: (): Promise<string | null> =>
     ipcRenderer.invoke("p2s:select-audio-file"),

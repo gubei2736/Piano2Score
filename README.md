@@ -103,7 +103,10 @@ pytest tests/test_pipeline_and_server.py -q
 # 前端类型检查、Vite 构建与 Electron 编译
 npm run build
 
-# 打包为免安装目录版（输出至 release/win-unpacked）
+# 打包为轻量安装版（Windows NSIS 安装包，不含大模型与运行时，首次启动按需下载并支持自定义目录）
+npm run dist:installer
+
+# 打包为全离线免安装目录版（输出至 release/win-unpacked）
 npm run pack
 
 # 打包安装包（Windows NSIS / macOS DMG）

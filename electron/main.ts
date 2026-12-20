@@ -3,6 +3,13 @@ import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  cancelRuntimeInstall,
+  getRuntimeStatus,
+  installRuntimeEnvironment,
+  saveRuntimeSettings,
+  type RuntimeSettings,
+} from "./runtimeManager";
 
 interface HandshakePayload {
   port: number;
@@ -35,46 +42,6 @@ function removeAgentEndpointFile(): void {
   } catch {
     // ignore cleanup failures
   }
-}
-
-function getPlatformBinDir(): string {
-  const base = app.isPackaged
-    ? path.join(process.resourcesPath, "bin")
-    : path.join(app.getAppPath(), "resources", "bin");
-  if (process.platform === "win32") return path.join(base, "win-x64");
-  if (process.platform === "darwin") return path.join(base, "mac-arm64");
-  return path.join(base, "linux-x64");
-}
-
-function getModelsDir(): string {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, "models")
-    : path.join(app.getAppPath(), "resources", "models");
-}
-
-function resolvePythonExecutable(): { pythonExe: string; runtimeRoot: string | null } {
-  if (process.env.P2S_PYTHON_EXE && fs.existsSync(process.env.P2S_PYTHON_EXE)) {
-    return { pythonExe: process.env.P2S_PYTHON_EXE, runtimeRoot: null };
-  }
-
-  if (app.isPackaged) {
-    const runtimeRoot = path.join(process.resourcesPath, "python-runtime");
-    const exe =
-      process.platform === "win32"
-        ? path.join(runtimeRoot, "python.exe")
-        : path.join(runtimeRoot, "bin", "python");
-    return { pythonExe: exe, runtimeRoot };
-  }
-
-  const publicCondaPython = "D:\\Public_Environment\\Conda\\envs\\piano2score\\python.exe";
-  if (fs.existsSync(publicCondaPython)) {
-    return {
-      pythonExe: publicCondaPython,
-      runtimeRoot: "D:\\Public_Environment\\Conda\\envs\\piano2score",
-    };
-  }
-
-  return { pythonExe: process.platform === "win32" ? "python.exe" : "python3", runtimeRoot: null };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -120,12 +87,31 @@ async function waitForHandshake(
   throw new Error(`Timed out waiting for Python sidecar handshake at ${handshakePath}`);
 }
 
+function stopBackendSidecar(): void {
+  backendConfig = null;
+  backendStartPromise = null;
+  removeAgentEndpointFile();
+  if (sidecarProc && sidecarProc.exitCode === null) {
+    try {
+      sidecarProc.kill();
+    } catch {
+      // ignore
+    }
+  }
+  sidecarProc = null;
+}
+
 async function startBackendSidecar(): Promise<BackendConfig> {
   if (backendConfig && sidecarProc && sidecarProc.exitCode === null) {
     return backendConfig;
   }
   if (backendStartPromise) {
     return backendStartPromise;
+  }
+
+  const runtimeStatus = getRuntimeStatus();
+  if (!runtimeStatus.ready) {
+    throw new Error(`RUNTIME_NOT_READY:${runtimeStatus.missing.join("、")}`);
   }
 
   backendStartPromise = (async () => {
@@ -137,9 +123,7 @@ async function startBackendSidecar(): Promise<BackendConfig> {
     fs.mkdirSync(runtimeDir, { recursive: true });
     const handshakePath = path.join(runtimeDir, `handshake-${crypto.randomUUID()}.json`);
 
-    const { pythonExe, runtimeRoot } = resolvePythonExecutable();
-    const binDir = getPlatformBinDir();
-    const modelsDir = getModelsDir();
+    const { pythonExe, runtimeRoot, binDir, modelsDir } = runtimeStatus.resolvedPaths;
     const ffmpegName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
     const ffmpegPath = path.join(binDir, ffmpegName);
 
@@ -159,27 +143,40 @@ async function startBackendSidecar(): Promise<BackendConfig> {
     }
 
     const appRoot = app.isPackaged ? process.resourcesPath : app.getAppPath();
+    const backendPkgRoot = app.isPackaged ? path.join(appRoot, "backend_pkg") : appRoot;
+    const launcherScript = path.join(backendPkgRoot, "backend", "launch_server.py");
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: pathSegments.join(path.delimiter),
       PYTHONNOUSERSITE: "1",
+      PYTHONUTF8: "1",
       PYTORCH_ENABLE_MPS_FALLBACK: "1",
       P2S_AUTH_TOKEN: authToken,
       P2S_FFMPEG_PATH: ffmpegPath,
       P2S_MODELS_DIR: modelsDir,
-      PYTHONPATH: app.isPackaged ? path.join(appRoot, "backend_pkg") : appRoot,
+      PYTHONPATH: backendPkgRoot,
     };
 
-    const args = [
-      "-m",
-      "backend.server",
-      "--handshake-file",
-      handshakePath,
-      "--parent-pid",
-      String(process.pid),
-      "--data-dir",
-      userDataDir,
-    ];
+    const args = fs.existsSync(launcherScript)
+      ? [
+          launcherScript,
+          "--handshake-file",
+          handshakePath,
+          "--parent-pid",
+          String(process.pid),
+          "--data-dir",
+          userDataDir,
+        ]
+      : [
+          "-m",
+          "backend.server",
+          "--handshake-file",
+          handshakePath,
+          "--parent-pid",
+          String(process.pid),
+          "--data-dir",
+          userDataDir,
+        ];
 
     const proc = spawn(pythonExe, args, {
       cwd: appRoot,
@@ -311,6 +308,59 @@ function registerIpcHandlers(): void {
     return await startBackendSidecar();
   });
 
+  ipcMain.handle("p2s:get-runtime-status", () => {
+    return getRuntimeStatus();
+  });
+
+  ipcMain.handle("p2s:select-runtime-dir", async (_event, defaultDir?: string) => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "选择 AI 推理环境与模型存储目录",
+      defaultPath: defaultDir && fs.existsSync(defaultDir) ? defaultDir : undefined,
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return null;
+    }
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle("p2s:save-runtime-settings", async (_event, partial: Partial<RuntimeSettings>) => {
+    const prevStatus = getRuntimeStatus();
+    const saved = saveRuntimeSettings(partial);
+    const nextStatus = getRuntimeStatus(saved);
+    if (prevStatus.resolvedPaths.runtimeDir !== nextStatus.resolvedPaths.runtimeDir) {
+      stopBackendSidecar();
+    }
+    let cfg: BackendConfig | null = null;
+    if (nextStatus.ready) {
+      try {
+        cfg = await startBackendSidecar();
+      } catch (err) {
+        console.warn("[electron] Sidecar start after saving runtime settings failed:", err);
+      }
+    }
+    return { status: nextStatus, backendConfig: cfg };
+  });
+
+  ipcMain.handle("p2s:install-runtime", async (_event, partial: Partial<RuntimeSettings>) => {
+    stopBackendSidecar();
+    const status = await installRuntimeEnvironment(partial, (evt) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("p2s:runtime-progress", evt);
+      }
+    });
+    let cfg: BackendConfig | null = null;
+    if (status.ready) {
+      cfg = await startBackendSidecar();
+    }
+    return { status, backendConfig: cfg };
+  });
+
+  ipcMain.handle("p2s:cancel-runtime-install", () => {
+    return cancelRuntimeInstall();
+  });
+
   ipcMain.handle("p2s:select-audio-file", async () => {
     if (!mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -440,9 +490,11 @@ if (!gotTheLock) {
     nativeTheme.themeSource = "light";
     registerIpcHandlers();
     createWindow();
-    startBackendSidecar().catch((err) => {
-      console.error("[electron] Failed to prewarm backend sidecar:", err);
-    });
+    if (getRuntimeStatus().ready) {
+      startBackendSidecar().catch((err) => {
+        console.error("[electron] Failed to prewarm backend sidecar:", err);
+      });
+    }
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {

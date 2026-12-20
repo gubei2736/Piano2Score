@@ -1,0 +1,42 @@
+{
+  "appId": "com.piano2score.desktop",
+  "productName": "Piano2Score",
+  "icon": "build/icon.ico",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "backend",
+      "to": "backend_pkg/backend",
+      "filter": [
+        "**/*.py",
+        "requirements-lock.txt",
+        "benchmarks/synthetic_fixtures/**/*"
+      ]
+    }
+  ],
+  "win": {
+    "icon": "build/icon.ico",
+    "artifactName": "Piano2Score-Setup-${version}-win-${arch}.${ext}",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowElevation": true,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Piano2Score"
+  }
+}

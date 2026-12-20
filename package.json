@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
     "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder"
+    "dist": "npm run build && electron-builder",
+    "dist:installer": "npm run build && electron-builder --config electron-builder.installer.json"
   },
   "dependencies": {
     "@tonejs/midi": "^2.0.28",

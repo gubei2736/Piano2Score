@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Midi } from "@tonejs/midi";
-import { Check, FileAudio, FileMusic, FileText, Loader2, RotateCcw, Trash2, Upload, X } from "lucide-react";
+import { Check, Download, FileAudio, FileMusic, FileText, Loader2, RotateCcw, Settings2, Trash2, Upload, X } from "lucide-react";
 import * as Tone from "tone";
 import type WaveSurfer from "wavesurfer.js";
 import { AudioSyncStrip } from "./components/AudioSyncStrip";
 import { MidiWaterfallCanvas } from "./components/MidiWaterfallCanvas";
 import { QuickFixSidebar } from "./components/QuickFixSidebar";
+import { RuntimeSetupModal } from "./components/RuntimeSetupModal";
 import { SheetCanvas } from "./components/SheetCanvas";
 import { TopPlayerBar } from "./components/TopPlayerBar";
 import {
@@ -14,6 +15,7 @@ import {
   type WorkspaceTrackItem,
 } from "./components/WorkspaceSidebar";
 import { DEMO_JOB_RESULT, DEMO_MUSICXML, DEMO_SIMPLIFIED_MUSICXML } from "./demo/sampleScore";
+import type { RuntimeStatus } from "./types/global";
 import type {
   BackendConfig,
   ExportFormat,
@@ -135,6 +137,8 @@ export function App(): React.ReactElement {
   // Modals & theme
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
+  const [showRuntimeSetupModal, setShowRuntimeSetupModal] = useState<boolean>(false);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("pdf");
   const [isDark, setIsDark] = useState<boolean>(false);
   const [forceLightPaper, setForceLightPaper] = useState<boolean>(false);
@@ -180,60 +184,72 @@ export function App(): React.ReactElement {
     }, 3200);
   }, []);
 
-  // Obtain dynamic sidecar port + token via Electron preload & hydrate backend staged drafts
+  // Obtain runtime status & dynamic sidecar port + token via Electron preload & hydrate staged drafts
   useEffect(() => {
     let mounted = true;
-    if (window.piano2score) {
-      window.piano2score
-        .getBackendConfig()
-        .then(async (cfg) => {
+    const initDesktopBackend = async () => {
+      if (!window.piano2score) return;
+      if (window.piano2score.getRuntimeStatus) {
+        try {
+          const st = await window.piano2score.getRuntimeStatus();
           if (!mounted) return;
-          setBackendConfig(cfg);
-          try {
-            const resp = await fetch(`${cfg.baseUrl}/api/v1/staged`, {
-              headers: { "X-P2S-Token": cfg.token },
-            });
-            if (!resp.ok || !mounted) return;
-            const payload = (await resp.json()) as {
-              items?: Array<{
-                job_id?: string;
-                title?: string;
-                staged_at?: number;
-                result?: JobResultResponse;
-                patches_by_id?: Record<string, NotePatch>;
-              }>;
-            };
-            const list = Array.isArray(payload?.items) ? payload.items : [];
-            if (list.length > 0) {
-              setStagedDraftsMap((prev) => {
-                let changed = false;
-                const next = { ...prev };
-                for (const item of list) {
-                  if (item?.job_id && item?.result && !next[item.job_id]) {
-                    next[item.job_id] = {
-                      id: item.job_id,
-                      title: item.title || item.result.audio_filename || item.job_id,
-                      updatedAt:
-                        typeof item.staged_at === "number" ? Math.round(item.staged_at * 1000) : Date.now(),
-                      isDemo: false,
-                      result: item.result,
-                      patchesById: item.patches_by_id || {},
-                    };
-                    changed = true;
-                  }
-                }
-                if (changed) persistLocalStagedDrafts(next);
-                return changed ? next : prev;
-              });
-            }
-          } catch {
-            // ignore transient sidecar sync error
+          setRuntimeStatus(st);
+          if (!st.ready) {
+            return;
           }
-        })
-        .catch((err) => {
-          console.error("Failed to fetch backend config:", err);
-        });
-    }
+        } catch {
+          // fall through to getBackendConfig
+        }
+      }
+      try {
+        const cfg = await window.piano2score.getBackendConfig();
+        if (!mounted) return;
+        setBackendConfig(cfg);
+        try {
+          const resp = await fetch(`${cfg.baseUrl}/api/v1/staged`, {
+            headers: { "X-P2S-Token": cfg.token },
+          });
+          if (!resp.ok || !mounted) return;
+          const payload = (await resp.json()) as {
+            items?: Array<{
+              job_id?: string;
+              title?: string;
+              staged_at?: number;
+              result?: JobResultResponse;
+              patches_by_id?: Record<string, NotePatch>;
+            }>;
+          };
+          const list = Array.isArray(payload?.items) ? payload.items : [];
+          if (list.length > 0) {
+            setStagedDraftsMap((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const item of list) {
+                if (item?.job_id && item?.result && !next[item.job_id]) {
+                  next[item.job_id] = {
+                    id: item.job_id,
+                    title: item.title || item.result.audio_filename || item.job_id,
+                    updatedAt:
+                      typeof item.staged_at === "number" ? Math.round(item.staged_at * 1000) : Date.now(),
+                    isDemo: false,
+                    result: item.result,
+                    patchesById: item.patches_by_id || {},
+                  };
+                  changed = true;
+                }
+              }
+              if (changed) persistLocalStagedDrafts(next);
+              return changed ? next : prev;
+            });
+          }
+        } catch {
+          // ignore transient sidecar sync error
+        }
+      } catch (err) {
+        console.error("Failed to fetch backend config:", err);
+      }
+    };
+    void initDesktopBackend();
     return () => {
       mounted = false;
     };
@@ -1057,11 +1073,33 @@ export function App(): React.ReactElement {
     setImportError(null);
     let cfg = backendConfig;
     if (!cfg && window.piano2score) {
-      cfg = await window.piano2score.getBackendConfig();
-      setBackendConfig(cfg);
+      if (window.piano2score.getRuntimeStatus) {
+        const st = await window.piano2score.getRuntimeStatus().catch(() => null);
+        if (st) {
+          setRuntimeStatus(st);
+          if (!st.ready) {
+            setShowRuntimeSetupModal(true);
+            setImportError("请先完成离线 Python / PyTorch 推理环境与模型下载后再导入音频。");
+            return;
+          }
+        }
+      }
+      try {
+        cfg = await window.piano2score.getBackendConfig();
+        setBackendConfig(cfg);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("RUNTIME_NOT_READY")) {
+          setShowRuntimeSetupModal(true);
+          setImportError("请先下载离线 Python / PyTorch 推理环境与模型权重。");
+          return;
+        }
+        setImportError(`启动本地推理服务失败：${msg}`);
+        return;
+      }
     }
     if (!cfg) {
-      setImportError("后端推理服务尚未就绪，请通过 Electron 桌面端启动或检查 Sidecar 进程。");
+      setImportError("后端推理服务尚未就绪，请先配置本地推理环境或检查 Sidecar 进程。");
       return;
     }
 
@@ -1769,6 +1807,36 @@ export function App(): React.ReactElement {
               </div>
             )}
 
+            {runtimeStatus && !runtimeStatus.ready && (
+              <div
+                data-testid="runtime-missing-banner"
+                className="rounded-xl p-3.5 border text-left flex items-center justify-between gap-3"
+                style={{
+                  backgroundColor: "rgba(217, 119, 6, 0.08)",
+                  borderColor: "rgba(217, 119, 6, 0.35)",
+                }}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-xs font-semibold" style={{ color: "var(--accent-amber)" }}>
+                    首次使用需下载本地 AI 推理环境与模型
+                  </div>
+                  <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    支持自定义安装目录（如 D 盘），可选 GPU 加速或 CPU 轻量版。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="open-runtime-setup-btn"
+                  onClick={() => setShowRuntimeSetupModal(true)}
+                  className="h-8 px-3 rounded-lg text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0 hover:opacity-90 transition"
+                  style={{ backgroundColor: "var(--accent-primary)" }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  下载配置
+                </button>
+              </div>
+            )}
+
             <div
               data-testid="landing-audio-dropzone"
               onClick={handleChooseFileAndImport}
@@ -1869,8 +1937,21 @@ export function App(): React.ReactElement {
               </div>
             )}
 
-            <div className="pt-2 border-t flex items-center justify-between text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-              <span style={{ color: "var(--ink-muted)" }}>首次使用可先预览交互式工作台：</span>
+            <div className="pt-2 border-t flex items-center justify-between gap-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
+              {window.piano2score?.getRuntimeStatus ? (
+                <button
+                  type="button"
+                  data-testid="manage-runtime-btn"
+                  onClick={() => setShowRuntimeSetupModal(true)}
+                  className="inline-flex items-center gap-1 hover:underline"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  {runtimeStatus?.ready ? "推理环境与模型目录" : "配置推理环境"}
+                </button>
+              ) : (
+                <span style={{ color: "var(--ink-muted)" }}>首次使用可先预览交互式工作台：</span>
+              )}
               <button
                 type="button"
                 onClick={handleLoadDemo}
@@ -2348,6 +2429,22 @@ export function App(): React.ReactElement {
           </div>
         </div>
       )}
+
+      <RuntimeSetupModal
+        open={showRuntimeSetupModal}
+        status={runtimeStatus}
+        onClose={() => setShowRuntimeSetupModal(false)}
+        onStatusUpdated={(nextStatus, nextCfg) => {
+          setRuntimeStatus(nextStatus);
+          if (nextCfg) {
+            setBackendConfig(nextCfg);
+            setImportError(null);
+            showToast("AI 推理环境已就绪，可以导入纯钢琴音频");
+          } else if (!nextStatus.ready) {
+            setBackendConfig(null);
+          }
+        }}
+      />
 
       {(viewStage !== "workbench" || showImportModal) && toastMessage && (
         <div
